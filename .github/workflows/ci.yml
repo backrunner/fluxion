@@ -52,6 +52,8 @@ jobs:
           python3 -m unittest discover -s scripts/release -p 'test_*.py'
           sh -n desktop/native/install-update.sh
           bash -n scripts/release/upload-r2.sh
+          bash -n skills/fluxion-download/scripts/fluxion-dl.sh
+          bash -n plugins/fluxion/scripts/run-fluxion-mcp.sh
 
       - name: Test native application and core
         run: |
@@ -67,6 +69,7 @@ jobs:
           bundle=target/universal-apple-darwin/release/bundle
           lipo "${bundle}/Fluxion.app/Contents/MacOS/fluxion-app" -verify_arch arm64 x86_64
           lipo "${bundle}/Fluxion.app/Contents/MacOS/fluxion-browser-host" -verify_arch arm64 x86_64
+          lipo "${bundle}/Fluxion.app/Contents/MacOS/fluxion" -verify_arch arm64 x86_64
           codesign --verify --deep --strict "${bundle}/Fluxion.app"
           hdiutil verify "${bundle}/Fluxion_0.1.0_universal.dmg"
           test -s "${bundle}/Fluxion.app.tar.gz"

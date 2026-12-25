@@ -163,6 +163,17 @@ impl Form {
                     this.preview = None;
                     this.preview_generation = 0;
                     this.resolving = false;
+                    let src = this.value("source", cx);
+                    let src_trimmed = src.trim();
+                    let is_bt = src_trimmed.starts_with("magnet:")
+                        || (src_trimmed.ends_with(".torrent")
+                            && std::path::Path::new(src_trimmed).is_absolute());
+                    let conn = this.value("connections", cx);
+                    if is_bt && conn.trim() == "16" {
+                        this.set("connections", "128", window, cx);
+                    } else if !is_bt && conn.trim() == "128" {
+                        this.set("connections", "16", window, cx);
+                    }
                     cx.notify();
                 }
             }),

@@ -1,0 +1,6 @@
+{
+  "name": "fluxion",
+  "description": "High-speed multi-threaded file downloads powered by Fluxion (MCP server + download workflow rules).",
+  "version": "0.1.0",
+  "homepage": "https://fluxion.alkinum.com"
+}

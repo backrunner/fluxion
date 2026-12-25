@@ -101,13 +101,43 @@ pub fn part_path(path: &Path) -> PathBuf {
 }
 
 pub async fn preallocate(path: &Path, len: u64) -> Result<()> {
-    let file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .await?;
-    file.set_len(len).await?;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        #[cfg(target_os = "macos")]
+        if len > 0 {
+            use std::os::fd::AsRawFd;
+            let current_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if current_len < len
+                && let Ok(target) = libc::off_t::try_from(len - current_len)
+            {
+                // Best-effort APFS/HFS+ extent reservation to reduce fragmentation under
+                // high-concurrency random-offset segment writes; falls back cleanly to set_len.
+                let mut store = libc::fstore_t {
+                    fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+                    fst_posmode: libc::F_PEOFPOSMODE,
+                    fst_offset: 0,
+                    fst_length: target,
+                    fst_bytesalloc: 0,
+                };
+                let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+                if rc == -1 {
+                    store.fst_flags = libc::F_ALLOCATEALL;
+                    let _ =
+                        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+                }
+            }
+        }
+        file.set_len(len)?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| FluxionError::new(FluxionErrorKind::Unknown, error.to_string()))??;
     Ok(())
 }
 

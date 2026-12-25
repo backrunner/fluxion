@@ -149,8 +149,12 @@ impl HttpSegment {
 
 impl HttpTaskConfig {
     pub const DEFAULT_MAX_CONNECTIONS: u16 = 16;
-    pub const DEFAULT_MIN_SPLIT_SIZE: u64 = 8 * 1024 * 1024;
+    pub const DEFAULT_MIN_SPLIT_SIZE: u64 = 1024 * 1024;
     pub const DEFAULT_REDIRECT_LIMIT: u8 = 10;
+}
+
+impl BtTaskConfig {
+    pub const DEFAULT_MAX_CONNECTIONS: u32 = 128;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

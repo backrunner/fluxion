@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use fluxion_core::{
@@ -10,7 +13,8 @@ use suppaftp::{Mode, tokio::AsyncFtpStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
-const BUFFER_SIZE: usize = 128 * 1024;
+const BUFFER_SIZE: usize = 256 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 
 pub struct FtpEngine;
 
@@ -153,12 +157,14 @@ async fn run_ftp_download(
     let mut stream = control
         .network_io(async { ftp.retr_as_stream(&remote_path).await.map_err(ftp_error) })
         .await?;
-    let mut file = tokio::fs::OpenOptions::new()
+    let raw_file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&part)
         .await?;
+    let mut file = tokio::io::BufWriter::with_capacity(BUFFER_SIZE, raw_file);
     let mut downloaded = existing;
+    let mut last_progress = Instant::now() - PROGRESS_INTERVAL;
     let transfer: Result<bool> = async {
         let mut buffer = vec![0_u8; BUFFER_SIZE];
         loop {
@@ -177,7 +183,15 @@ async fn run_ftp_download(
             }
             file.write_all(&buffer[..read]).await?;
             downloaded += read as u64;
-            throttled_progress(ctx, task.task.id, downloaded, total, false).await?;
+            throttled_progress(
+                ctx,
+                task.task.id,
+                downloaded,
+                total,
+                &mut last_progress,
+                false,
+            )
+            .await?;
         }
     }
     .await;
@@ -203,7 +217,15 @@ async fn run_ftp_download(
             return Err(error);
         }
     }
-    throttled_progress(ctx, task.task.id, downloaded, total, true).await?;
+    throttled_progress(
+        ctx,
+        task.task.id,
+        downloaded,
+        total,
+        &mut last_progress,
+        true,
+    )
+    .await?;
     validate_size(&part, total).await?;
     tokio::fs::rename(part, &output).await?;
     Ok(EngineExit::Completed {
@@ -286,9 +308,11 @@ async fn throttled_progress(
     task_id: fluxion_core::TaskId,
     downloaded: u64,
     total: Option<u64>,
+    last_progress: &mut Instant,
     force: bool,
 ) -> Result<()> {
-    if force || downloaded % (1024 * 1024) < BUFFER_SIZE as u64 {
+    if force || last_progress.elapsed() >= PROGRESS_INTERVAL {
+        *last_progress = Instant::now();
         ctx.progress(task_id, downloaded, 0, total).await?;
     }
     Ok(())

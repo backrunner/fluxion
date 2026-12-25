@@ -11,8 +11,11 @@ fluxion-bt = { path = "../fluxion-bt" }
 fluxion-core = { path = "../fluxion-core" }
 fluxion-ftp = { path = "../fluxion-ftp" }
 fluxion-http = { path = "../fluxion-http" }
+fluxion-platform = { path = "../fluxion-platform" }
 fluxion-sftp = { path = "../fluxion-sftp" }
 fluxion-storage = { path = "../fluxion-storage" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
-
-fluxion-platform = { path = "../fluxion-platform" }
+tokio-util.workspace = true
+tracing.workspace = true

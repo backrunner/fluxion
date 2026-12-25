@@ -66,6 +66,9 @@ impl TaskControl {
     /// exceed its own cap nor break the global budget. Returns early when the
     /// task is cancelled so pause/stop never hang on a starved limiter.
     pub async fn acquire_download(&self, bytes: u64) {
+        if self.task_download.is_unlimited() && self.global.global_download.is_unlimited() {
+            return;
+        }
         tokio::select! {
             _ = async {
                 self.task_download.acquire(bytes).await;
@@ -76,6 +79,9 @@ impl TaskControl {
     }
 
     pub async fn acquire_upload(&self, bytes: u64) {
+        if self.task_upload.is_unlimited() && self.global.global_upload.is_unlimited() {
+            return;
+        }
         tokio::select! {
             _ = async {
                 self.task_upload.acquire(bytes).await;

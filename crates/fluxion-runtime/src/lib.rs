@@ -1,3 +1,5 @@
+pub mod ipc;
+
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;

@@ -10,7 +10,7 @@ use fluxion_core::{
 use futures::TryStreamExt;
 use sqlx::{
     Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
 /// Marker persisted in `tasks.credentials_json` when the actual credential
@@ -54,9 +54,11 @@ impl SqliteTaskStore {
             .filename(path.as_ref())
             .create_if_missing(true)
             .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal);
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(10));
         let pool = SqlitePoolOptions::new()
-            .max_connections(5)
+            .max_connections(8)
             .connect_with(options)
             .await
             .map_err(storage_error)?;

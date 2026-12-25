@@ -2687,6 +2687,8 @@ dependencies = [
  "fluxion-storage",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2761,6 +2763,7 @@ dependencies = [
  "core-foundation 0.10.0",
  "fluxion-core",
  "keyring",
+ "libc",
  "tokio",
  "tracing",
  "url",
@@ -2778,7 +2781,11 @@ dependencies = [
  "fluxion-platform",
  "fluxion-sftp",
  "fluxion-storage",
+ "serde",
+ "serde_json",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2788,6 +2795,7 @@ dependencies = [
  "async-trait",
  "fluxion-core",
  "fluxion-storage",
+ "futures",
  "percent-encoding",
  "rand 0.10.1",
  "russh",

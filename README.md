@@ -24,13 +24,13 @@ light/dark themes and compact task controls. See [native desktop notes](docs/nat
 
 ## Highlights
 
-- HTTP and HTTPS downloads with redirect probing, Range detection, segmented transfers, resume validators, retries, and single-connection fallback.
-- BitTorrent downloads from torrent files and magnet links, with file selection, live piece/file state, seeding, share-ratio limits, and trackers.
-- FTP and SFTP downloads with partial-file resume; SFTP uses trust-on-first-use host-key verification.
-- Global and per-task upload/download limits plus direct or system-proxy routing.
+- HTTP and HTTPS downloads with redirect probing, Range detection, up to 128 concurrent segmented connections (default 16, 1 MiB split floor), dynamic work-stealing + 256 KiB endgame tail-splitting, lock-free 256 KiB buffered `pwrite` I/O, macOS contiguous extent preallocation, resume validators, retries, and single-connection fallback.
+- BitTorrent downloads from torrent files and magnet links, with dual-stack TCP + uTP (BEP-29), automatic UPnP port forwarding, 128 default peers (up to 512), file selection, live piece/file state, seeding, share-ratio limits, and trackers.
+- FTP and SFTP downloads with 256 KiB buffered partial-file resume; SFTP uses a 16 MiB SSH channel window, 32-way sliding-window read pipelining, and trust-on-first-use host-key verification.
+- Global and per-task upload/download limits (with zero-lock fast path when unlimited) plus direct, custom, or system-proxy routing.
 - Task lifecycle controls, batch actions, search, filters, a trash workflow, and signed application updates.
 - English, Simplified Chinese, Japanese, and Korean interface languages.
-- A daemon-backed CLI for automation, events, settings, and redacted diagnostics.
+- A daemon-backed CLI (`fluxion download`, `fluxion task`), native **Model Context Protocol (MCP)** server (`fluxion mcp` / `fluxion-mcp`), and portable **Agent Skills & Plugin** ([agent integration guide](docs/agent-integration.md)) that sync live with a running `Fluxion.app` or auto-start `fluxiond`.
 - A Chromium browser extension with size-based HTTP capture and local credential inheritance.
 
 ## Protocol Status
@@ -72,8 +72,8 @@ The workspace keeps protocol engines and platform concerns separate:
 | `fluxion-platform` | Keychain and operating-system services |
 | `fluxion-runtime` | Production assembly of Core, storage, and engines |
 | `fluxion-browser` | Native Messaging host, strict browser DTOs, private App bridge |
-| `desktop/native/backend.rs` | Native App/Core commands, redacted snapshots, event delivery |
-| `fluxion-cli` | CLI, daemon, Unix-socket IPC, events, and diagnostics |
+| `desktop/native/backend.rs` | Native App/Core commands, redacted snapshots, event delivery, live App IPC |
+| `fluxion-cli` | High-speed `download` CLI, daemon, Unix-socket IPC, native stdio MCP server, and diagnostics |
 
 ## Development
 
@@ -101,18 +101,25 @@ For isolated manual testing, `python3 scripts/bundle-macos.py --preview` creates
 and `/tmp/fluxion-gpui-ui-check` data directory. No browser, dev server or JavaScript
 runtime is used by the desktop app.
 
-### CLI and daemon
+### CLI, daemon, and AI Agent MCP / Skills
 
 ```bash
 cargo build -p fluxion-cli --bins
-./target/debug/fluxion daemon start
-./target/debug/fluxion task add http \
+
+# One-shot multi-threaded high-speed download (auto-connects to Fluxion.app or auto-starts fluxiond)
+./target/debug/fluxion download \
   https://example.com/archive.zip \
   --save-dir "$HOME/Downloads" \
-  --max-connections 16
+  --max-connections 32 \
+  --compute-sha256 \
+  --json
+
+# Print or install the native MCP server for Claude, Cursor, Codex, Antigravity, Windsurf, or Gemini CLI
+./target/debug/fluxion mcp config
+./target/debug/fluxion mcp install --client antigravity
 ```
 
-Explore the command surface with `fluxion --help` and `fluxion task add --help`.
+Portable agent skills live under [`skills/fluxion-download/`](skills/fluxion-download/SKILL.md) and the multi-agent plugin bundle lives under [`plugins/fluxion/`](plugins/fluxion/plugin.json). See [docs/agent-integration.md](docs/agent-integration.md) and explore the full command surface with `fluxion --help`.
 
 ### Verification
 

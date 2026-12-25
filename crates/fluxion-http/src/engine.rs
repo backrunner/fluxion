@@ -1,6 +1,10 @@
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -30,16 +34,19 @@ pub struct HttpEngine {
     client: Client,
 }
 
-const SEGMENT_PROGRESS_PERSIST_INTERVAL: u64 = 1024 * 1024;
+const SEGMENT_WRITE_BUFFER_SIZE: usize = 256 * 1024;
+const ENDGAME_MIN_SPLIT_SIZE: u64 = 256 * 1024;
+const SEGMENT_PROGRESS_PERSIST_INTERVAL: u64 = 4 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_RETRIES: u8 = 5;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const READ_TIMEOUT: Duration = Duration::from_secs(45);
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl HttpEngine {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            client: build_client(HttpTaskConfig::DEFAULT_REDIRECT_LIMIT, None)?,
+            client: build_client(HttpTaskConfig::DEFAULT_REDIRECT_LIMIT, None, false)?,
         })
     }
 
@@ -56,7 +63,8 @@ impl HttpEngine {
         if proxy.is_none() && config.redirect_limit == HttpTaskConfig::DEFAULT_REDIRECT_LIMIT {
             return Ok(self.client.clone());
         }
-        build_client(config.redirect_limit, proxy.as_ref())
+        let bypass_loopback = matches!(policy, ProxyPolicy::System | ProxyPolicy::UseGlobal);
+        build_client(config.redirect_limit, proxy.as_ref(), bypass_loopback)
     }
 }
 
@@ -115,16 +123,29 @@ async fn resolve_proxy(ctx: &EngineContext, policy: &ProxyPolicy) -> Option<Prox
     }
 }
 
-fn build_client(redirect_limit: u8, proxy: Option<&ProxyConfig>) -> Result<Client> {
+fn build_client(
+    redirect_limit: u8,
+    proxy: Option<&ProxyConfig>,
+    bypass_loopback: bool,
+) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::limited(redirect_limit as usize))
         // Without these a black-holed connection pends forever and the
         // cancellation flag is never rechecked — pause/stop would hang.
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT);
+        .read_timeout(READ_TIMEOUT)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_max_idle_per_host(128);
     builder = match proxy {
         Some(config) => {
-            builder.proxy(reqwest::Proxy::all(config.url.as_str()).map_err(network_error)?)
+            let mut req_proxy = reqwest::Proxy::all(config.url.as_str()).map_err(network_error)?;
+            if bypass_loopback {
+                req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(
+                    "localhost,127.0.0.1,::1,.local",
+                ));
+            }
+            builder.proxy(req_proxy)
         }
         // Explicit direct: also ignore ambient env-var proxies.
         None => builder.no_proxy(),
@@ -134,9 +155,15 @@ fn build_client(redirect_limit: u8, proxy: Option<&ProxyConfig>) -> Result<Clien
 
 /// Time-based progress-event throttle shared by all workers of one task
 /// (design §3.4: aggregate progress every 250–500 ms).
+///
+/// Intermediate ticks run off the network critical path via a 1-permit
+/// semaphore so workers never pause socket reads for SQLite `BEGIN IMMEDIATE`
+/// transactions, while `force = true` drains any in-flight write before
+/// persisting final authoritative progress.
 #[derive(Clone)]
 struct ProgressThrottle {
     last: Arc<std::sync::Mutex<Instant>>,
+    inflight: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProgressThrottle {
@@ -145,6 +172,7 @@ impl ProgressThrottle {
             last: Arc::new(std::sync::Mutex::new(
                 Instant::now() - PROGRESS_EMIT_INTERVAL,
             )),
+            inflight: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -168,14 +196,29 @@ async fn emit_progress(
     total_bytes: Option<u64>,
     force: bool,
 ) {
-    if force || throttle.ready() {
-        // A failed progress write must not kill the download.
+    if force {
+        let _permit = throttle.inflight.acquire().await;
         if let Err(error) = ctx
             .progress(task_id, downloaded_bytes, uploaded_bytes, total_bytes)
             .await
         {
             warn!(?task_id, ?error, "failed to persist progress");
         }
+        return;
+    }
+    if throttle.ready()
+        && let Ok(permit) = throttle.inflight.clone().try_acquire_owned()
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(error) = ctx
+                .progress(task_id, downloaded_bytes, uploaded_bytes, total_bytes)
+                .await
+            {
+                warn!(?task_id, ?error, "failed to persist progress");
+            }
+        });
     }
 }
 
@@ -330,7 +373,16 @@ impl DownloadEngine for HttpEngine {
             .min_split_size
             .unwrap_or(HttpTaskConfig::DEFAULT_MIN_SPLIT_SIZE)
             .max(1);
+        // When `min_split_size` was not explicitly constrained by the caller,
+        // allow endgame work-stealing to split straggler tails down to 256 KiB
+        // so one slow TCP connection never stalls the final megabyte.
+        let endgame_split_size = config
+            .min_split_size
+            .unwrap_or(ENDGAME_MIN_SPLIT_SIZE)
+            .min(min_split_size)
+            .max(1);
         let existing_meta = ctx.storage.get_http_meta(task.task.id).await?;
+        let worker_url = resolve_worker_url(&config, &task.credentials, existing_meta.as_ref());
         let segmented = existing_meta
             .as_ref()
             .is_some_and(|meta| meta.supports_ranges)
@@ -378,28 +430,24 @@ impl DownloadEngine for HttpEngine {
                 .await?;
             debug!(
                 segments = segments.len(),
-                "starting segmented HTTP download"
+                max_connections, "starting segmented HTTP download"
             );
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&part_path)
-                .await?;
-            file.set_len(total).await?;
-            drop(file);
+            fluxion_platform::preallocate(&part_path, total).await?;
             self.download_segmented(
                 &client,
                 &ctx,
                 &task,
-                &config,
+                &worker_url,
                 &headers,
                 control.clone(),
                 &part_path,
                 segments,
                 total,
+                max_connections,
+                min_split_size,
+                endgame_split_size,
                 resume_validator.clone(),
-                throttle,
+                throttle.clone(),
             )
             .await?;
         } else {
@@ -425,7 +473,7 @@ impl DownloadEngine for HttpEngine {
                         &client,
                         &ctx,
                         &task,
-                        &config,
+                        &worker_url,
                         &headers,
                         control.clone(),
                         &part_path,
@@ -449,8 +497,10 @@ impl DownloadEngine for HttpEngine {
         }
 
         if control.is_cancelled() {
+            let _ = throttle.inflight.acquire().await;
             return Err(FluxionError::cancelled());
         }
+        let _ = throttle.inflight.acquire().await;
         validate_size(&part_path, task.task.total_bytes).await?;
         tokio::fs::rename(&part_path, &output_path).await?;
         Ok(EngineExit::Completed {
@@ -466,7 +516,7 @@ impl HttpEngine {
         client: &Client,
         ctx: &EngineContext,
         task: &PreparedTask,
-        config: &HttpTaskConfig,
+        target_url: &url::Url,
         headers: &[HeaderPair],
         control: TaskControl,
         part_path: &Path,
@@ -475,7 +525,7 @@ impl HttpEngine {
     ) -> Result<()> {
         let mut existing = existing_len(part_path).await?;
         let mut request = client
-            .get(config.url.clone())
+            .get(target_url.clone())
             .headers(build_headers(headers)?);
         if existing > 0 {
             request = request.header(RANGE, format!("bytes={existing}-"));
@@ -525,11 +575,12 @@ impl HttpEngine {
             .task
             .total_bytes
             .or_else(|| response.content_length().map(|len| len + existing));
-        let mut file = tokio::fs::OpenOptions::new()
+        let raw_file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(part_path)
             .await?;
+        let mut file = tokio::io::BufWriter::with_capacity(SEGMENT_WRITE_BUFFER_SIZE, raw_file);
         let mut downloaded = existing;
         let mut stream = response.bytes_stream();
         loop {
@@ -568,12 +619,7 @@ impl HttpEngine {
         min_split_size: u64,
     ) -> Result<Vec<HttpSegment>> {
         let existing = ctx.storage.list_http_segments(task_id).await?;
-        if !existing.is_empty()
-            && existing
-                .last()
-                .map(|segment| segment.end_byte + 1 == total)
-                .unwrap_or(false)
-        {
+        if segments_cover_total(&existing, total) {
             return Ok(existing);
         }
         let segments = plan_segments(total, max_connections, min_split_size)
@@ -600,101 +646,97 @@ impl HttpEngine {
         client: &Client,
         ctx: &EngineContext,
         task: &PreparedTask,
-        config: &HttpTaskConfig,
+        target_url: &url::Url,
         headers: &[HeaderPair],
         control: TaskControl,
         part_path: &Path,
         segments: Vec<HttpSegment>,
         total: u64,
+        max_connections: u16,
+        min_split_size: u64,
+        endgame_split_size: u64,
         resume_validator: Option<String>,
         throttle: ProgressThrottle,
     ) -> Result<()> {
-        let writer = Arc::new(PositionedWriter::open(part_path).await?);
+        let writer = PositionedWriter::open(part_path).await?;
         let completed = segments
             .iter()
             .map(|segment| segment.downloaded_bytes)
             .sum::<u64>();
-        let downloaded = Arc::new(tokio::sync::Mutex::new(completed));
+        let downloaded = Arc::new(AtomicU64::new(completed));
+        let coordinator = Arc::new(SegmentCoordinator::new(segments));
+        let worker_slots = usize::from(max_connections.max(1));
         let mut handles = tokio::task::JoinSet::new();
-        for segment in segments {
-            if segment.is_complete() {
-                continue;
-            }
+        for _ in 0..worker_slots {
             let client = client.clone();
-            let config = config.clone();
+            let target_url = target_url.clone();
             let headers = headers.to_vec();
             let writer = writer.clone();
             let control = control.clone();
             let ctx = ctx.clone();
             let task_id = task.task.id;
             let downloaded = downloaded.clone();
+            let coordinator = coordinator.clone();
             let resume_validator = resume_validator.clone();
             let throttle = throttle.clone();
             handles.spawn(async move {
-                let mut attempts = 0_u8;
-                let mut segment = segment;
                 loop {
-                    attempts += 1;
-                    match download_segment_once(
-                        &client,
-                        &config,
-                        &headers,
-                        writer.clone(),
-                        control.clone(),
-                        ctx.clone(),
-                        task_id,
-                        downloaded.clone(),
-                        total,
-                        resume_validator.as_deref(),
-                        &mut segment,
-                        &throttle,
-                    )
-                    .await
-                    {
-                        Ok(()) => return Ok(()),
-                        Err(error)
-                            if attempts < MAX_RETRIES
-                                && is_retryable(&error)
-                                && !control.is_cancelled() =>
+                    if control.is_cancelled() {
+                        return Err(FluxionError::cancelled());
+                    }
+                    let Some((mut segment, bounds)) = coordinator
+                        .acquire_work(&ctx, task_id, min_split_size, endgame_split_size)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    let mut attempts = 0_u8;
+                    loop {
+                        attempts += 1;
+                        match download_segment_once(
+                            &client,
+                            &target_url,
+                            &headers,
+                            writer.clone(),
+                            control.clone(),
+                            ctx.clone(),
+                            task_id,
+                            downloaded.clone(),
+                            coordinator.clone(),
+                            bounds.clone(),
+                            total,
+                            resume_validator.as_deref(),
+                            &mut segment,
+                            &throttle,
+                        )
+                        .await
                         {
-                            // Reload the persisted state and roll the shared
-                            // task counter back by whatever this attempt
-                            // counted beyond the persisted offset — otherwise
-                            // re-downloaded bytes are counted twice and the
-                            // progress can exceed 100%.
-                            let stored = ctx
-                                .storage
-                                .list_http_segments(task_id)
-                                .await
-                                .ok()
-                                .and_then(|items| {
-                                    items.into_iter().find(|item| item.index == segment.index)
-                                });
-                            let persisted = stored
-                                .as_ref()
-                                .map(|item| item.downloaded_bytes)
-                                .unwrap_or(0);
-                            let rollback = segment.downloaded_bytes.saturating_sub(persisted);
-                            if rollback > 0 {
-                                let mut count = downloaded.lock().await;
-                                *count = count.saturating_sub(rollback);
+                            Ok(()) => break,
+                            Err(error)
+                                if attempts < MAX_RETRIES
+                                    && is_retryable(&error)
+                                    && !control.is_cancelled() =>
+                            {
+                                segment.retry_count = u32::from(attempts);
+                                segment.last_error = Some(error.to_string());
+                                let _ = coordinator
+                                    .persist_segment(&ctx, task_id, &mut segment, &bounds)
+                                    .await;
+                                warn!(
+                                    ?task_id,
+                                    segment = segment.index,
+                                    attempt = attempts,
+                                    %error,
+                                    "segment failed; retrying"
+                                );
+                                cancellable(&control, tokio::time::sleep(retry_backoff(attempts)))
+                                    .await?;
                             }
-                            let mut next = stored.unwrap_or_else(|| {
-                                let mut fallback = segment.clone();
-                                fallback.downloaded_bytes = persisted;
-                                fallback
-                            });
-                            next.retry_count = u32::from(attempts);
-                            next.last_error = Some(error.to_string());
-                            let _ = ctx
-                                .storage
-                                .update_http_segment(task_id, next.clone())
-                                .await;
-                            segment = next;
-                            warn!(?task_id, segment = segment.index, attempt = attempts, %error, "segment failed; retrying");
-                            cancellable(&control, tokio::time::sleep(retry_backoff(attempts))).await?;
+                            Err(error) => {
+                                coordinator.mark_inactive(segment.index, &bounds).await;
+                                return Err(error);
+                            }
                         }
-                        Err(error) => return Err(error),
                     }
                 }
             });
@@ -729,45 +771,336 @@ impl HttpEngine {
     }
 }
 
+/// Byte bounds of a live segment shared between its owning worker and idle
+/// sibling workers looking to steal the slow tail of the largest remaining range.
+struct SegmentBounds {
+    /// Next byte offset that the owning worker will accept into its write buffer.
+    accepted_offset: u64,
+    /// Inclusive last byte offset assigned to this segment (may be lowered by a
+    /// stealer, never below `accepted_offset`).
+    end_byte: u64,
+    finished: bool,
+}
+
+struct ActiveSegmentSlot {
+    segment: HttpSegment,
+    bounds: Arc<std::sync::Mutex<SegmentBounds>>,
+}
+
+struct CoordinatorState {
+    pending: VecDeque<HttpSegment>,
+    active: Vec<ActiveSegmentSlot>,
+    next_index: u32,
+}
+
+struct SegmentCoordinator {
+    state: tokio::sync::Mutex<CoordinatorState>,
+}
+
+impl SegmentCoordinator {
+    fn new(segments: Vec<HttpSegment>) -> Self {
+        let next_index = segments
+            .iter()
+            .map(|segment| segment.index)
+            .max()
+            .map_or(0, |max_idx| max_idx.saturating_add(1));
+        let pending = segments
+            .into_iter()
+            .filter(|segment| !segment.is_complete())
+            .collect();
+        Self {
+            state: tokio::sync::Mutex::new(CoordinatorState {
+                pending,
+                active: Vec::new(),
+                next_index,
+            }),
+        }
+    }
+
+    /// Pop a queued segment or dynamically split the second half of the active
+    /// segment with the most remaining bytes. Prefers normal `min_split_size`
+    /// splits first, then falls back to `endgame_split_size` so idle workers
+    /// eliminate slow straggler tails instead of exiting early.
+    async fn acquire_work(
+        &self,
+        ctx: &EngineContext,
+        task_id: TaskId,
+        min_split_size: u64,
+        endgame_split_size: u64,
+    ) -> Result<Option<(HttpSegment, Arc<std::sync::Mutex<SegmentBounds>>)>> {
+        let mut state = self.state.lock().await;
+        if let Some(segment) = state.pending.pop_front() {
+            let bounds = Arc::new(std::sync::Mutex::new(SegmentBounds {
+                accepted_offset: segment.next_offset(),
+                end_byte: segment.end_byte,
+                finished: false,
+            }));
+            state.active.push(ActiveSegmentSlot {
+                segment: segment.clone(),
+                bounds: bounds.clone(),
+            });
+            return Ok(Some((segment, bounds)));
+        }
+
+        let primary_splittable = min_split_size.max(1).saturating_mul(2);
+        let endgame_splittable = endgame_split_size.max(1).saturating_mul(2);
+        let mut best_slot: Option<(usize, u64)> = None;
+        for (idx, slot) in state.active.iter().enumerate() {
+            let guard = slot.bounds.lock().expect("segment bounds poisoned");
+            if guard.finished || guard.accepted_offset > guard.end_byte {
+                continue;
+            }
+            let remaining = guard.end_byte - guard.accepted_offset + 1;
+            if remaining >= endgame_splittable
+                && best_slot.is_none_or(|(_, best_rem)| remaining > best_rem)
+            {
+                best_slot = Some((idx, remaining));
+            }
+        }
+
+        let Some((donor_idx, candidate_rem)) = best_slot else {
+            return Ok(None);
+        };
+        let threshold = if candidate_rem >= primary_splittable {
+            primary_splittable
+        } else {
+            endgame_splittable
+        };
+
+        let (split_start, old_end, new_donor_end) = {
+            let mut guard = state.active[donor_idx]
+                .bounds
+                .lock()
+                .expect("segment bounds poisoned");
+            if guard.finished || guard.accepted_offset > guard.end_byte {
+                return Ok(None);
+            }
+            let remaining = guard.end_byte - guard.accepted_offset + 1;
+            if remaining < threshold {
+                return Ok(None);
+            }
+            let half = remaining / 2;
+            let split_start = guard.accepted_offset + half;
+            let old_end = guard.end_byte;
+            let new_donor_end = split_start - 1;
+            guard.end_byte = new_donor_end;
+            (split_start, old_end, new_donor_end)
+        };
+
+        state.active[donor_idx].segment.end_byte = new_donor_end;
+        let donor_snapshot = state.active[donor_idx].segment.clone();
+
+        let new_index = state.next_index;
+        state.next_index = state.next_index.saturating_add(1);
+        let stolen = HttpSegment {
+            index: new_index,
+            start_byte: split_start,
+            end_byte: old_end,
+            downloaded_bytes: 0,
+            state: HttpSegmentState::Pending,
+            retry_count: 0,
+            last_error: None,
+        };
+        let stolen_bounds = Arc::new(std::sync::Mutex::new(SegmentBounds {
+            accepted_offset: split_start,
+            end_byte: old_end,
+            finished: false,
+        }));
+
+        ctx.storage
+            .update_http_segment(task_id, donor_snapshot)
+            .await?;
+        ctx.storage
+            .update_http_segment(task_id, stolen.clone())
+            .await?;
+
+        debug!(
+            ?task_id,
+            donor = state.active[donor_idx].segment.index,
+            stolen = new_index,
+            split_start,
+            old_end,
+            "dynamically split slow/large HTTP segment"
+        );
+        state.active.push(ActiveSegmentSlot {
+            segment: stolen.clone(),
+            bounds: stolen_bounds.clone(),
+        });
+        Ok(Some((stolen, stolen_bounds)))
+    }
+
+    async fn persist_segment(
+        &self,
+        ctx: &EngineContext,
+        task_id: TaskId,
+        segment: &mut HttpSegment,
+        bounds: &std::sync::Mutex<SegmentBounds>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        {
+            let mut guard = bounds.lock().expect("segment bounds poisoned");
+            segment.end_byte = guard.end_byte;
+            if segment.state == HttpSegmentState::Completed {
+                guard.finished = true;
+            } else {
+                guard.accepted_offset = segment.next_offset();
+            }
+        }
+        if segment.state == HttpSegmentState::Completed {
+            state
+                .active
+                .retain(|slot| slot.segment.index != segment.index);
+        } else if let Some(slot) = state
+            .active
+            .iter_mut()
+            .find(|slot| slot.segment.index == segment.index)
+        {
+            slot.segment = segment.clone();
+        }
+        ctx.storage
+            .update_http_segment(task_id, segment.clone())
+            .await
+    }
+
+    async fn mark_inactive(&self, segment_index: u32, bounds: &std::sync::Mutex<SegmentBounds>) {
+        let mut state = self.state.lock().await;
+        bounds.lock().expect("segment bounds poisoned").finished = true;
+        state
+            .active
+            .retain(|slot| slot.segment.index != segment_index);
+    }
+}
+
+fn segments_cover_total(segments: &[HttpSegment], total: u64) -> bool {
+    if segments.is_empty() || total == 0 {
+        return false;
+    }
+    let mut ranges: Vec<(u64, u64)> = segments
+        .iter()
+        .map(|segment| (segment.start_byte, segment.end_byte))
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    if ranges[0].0 != 0 {
+        return false;
+    }
+    for pair in ranges.windows(2) {
+        if pair[0].0 > pair[0].1 || pair[0].1.checked_add(1) != Some(pair[1].0) {
+            return false;
+        }
+    }
+    let last = ranges[ranges.len() - 1];
+    last.0 <= last.1 && last.1.checked_add(1) == Some(total)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_segment_buffer(
+    writer: &PositionedWriter,
+    segment: &mut HttpSegment,
+    buf_offset: &mut u64,
+    write_buf: &mut Vec<u8>,
+    downloaded: &AtomicU64,
+) -> Result<()> {
+    if write_buf.is_empty() {
+        return Ok(());
+    }
+    let pending_len = write_buf.len() as u64;
+    let taken = std::mem::replace(write_buf, Vec::with_capacity(SEGMENT_WRITE_BUFFER_SIZE));
+    match writer.write_at_reuse(*buf_offset, taken).await {
+        Ok(reused) => {
+            *write_buf = reused;
+            *buf_offset += pending_len;
+            segment.downloaded_bytes += pending_len;
+            Ok(())
+        }
+        Err(error) => {
+            downloaded.fetch_sub(pending_len, Ordering::Relaxed);
+            Err(error)
+        }
+    }
+}
+
+/// Choose the fastest safe request URL for segment workers:
+/// skip repeating 301/302 redirect round-trips across all 16-128 workers when
+/// `final_url` is unredacted and either shares the original origin or carries
+/// no sensitive auth/cookie headers that `reqwest` would strip cross-origin.
+fn resolve_worker_url(
+    config: &HttpTaskConfig,
+    credentials: &fluxion_core::TaskCredentials,
+    meta: Option<&HttpResourceMeta>,
+) -> url::Url {
+    let Some(meta) = meta else {
+        return config.url.clone();
+    };
+    if meta.final_url == config.url {
+        return config.url.clone();
+    }
+    let final_str = meta.final_url.as_str();
+    if fluxion_core::url_has_sensitive_material(&config.url)
+        || credentials.extra.contains_key(SECRET_HTTP_SOURCE_URL)
+        || final_str.contains("<redacted>")
+        || final_str.contains("%3Credacted%3E")
+    {
+        return config.url.clone();
+    }
+    let has_sensitive_headers = !credentials.headers.is_empty()
+        || config
+            .headers
+            .iter()
+            .any(|h| fluxion_core::is_sensitive_header(&h.name));
+    if meta.final_url.origin() == config.url.origin() || !has_sensitive_headers {
+        meta.final_url.clone()
+    } else {
+        config.url.clone()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_segment_once(
     client: &Client,
-    config: &HttpTaskConfig,
+    target_url: &url::Url,
     headers: &[HeaderPair],
-    writer: Arc<PositionedWriter>,
+    writer: PositionedWriter,
     control: TaskControl,
     ctx: EngineContext,
     task_id: TaskId,
-    downloaded: Arc<tokio::sync::Mutex<u64>>,
+    downloaded: Arc<AtomicU64>,
+    coordinator: Arc<SegmentCoordinator>,
+    bounds: Arc<std::sync::Mutex<SegmentBounds>>,
     total: u64,
     resume_validator: Option<&str>,
     segment: &mut HttpSegment,
     throttle: &ProgressThrottle,
 ) -> Result<()> {
-    let segment_len = segment.end_byte - segment.start_byte + 1;
-    if segment.downloaded_bytes > segment_len {
+    let req_end = {
+        let mut guard = bounds.lock().expect("segment bounds poisoned");
+        segment.end_byte = guard.end_byte;
+        guard.accepted_offset = segment.next_offset();
+        guard.end_byte
+    };
+    let initial_segment_len = req_end - segment.start_byte + 1;
+    if segment.downloaded_bytes > initial_segment_len {
         return Err(FluxionError::new(
             FluxionErrorKind::RangeNotSupported,
             "stored segment progress exceeds segment size",
         ));
     }
     let range_start = segment.next_offset();
-    if range_start > segment.end_byte {
+    if range_start > req_end {
         segment.state = HttpSegmentState::Completed;
-        ctx.storage
-            .update_http_segment(task_id, segment.clone())
+        coordinator
+            .persist_segment(&ctx, task_id, segment, &bounds)
             .await?;
         return Ok(());
     }
     segment.state = HttpSegmentState::Downloading;
-    ctx.storage
-        .update_http_segment(task_id, segment.clone())
+    coordinator
+        .persist_segment(&ctx, task_id, segment, &bounds)
         .await?;
     let mut last_persisted = segment.downloaded_bytes;
     let mut request = client
-        .get(config.url.clone())
+        .get(target_url.clone())
         .headers(build_headers(headers)?)
-        .header(RANGE, format!("bytes={}-{}", range_start, segment.end_byte));
+        .header(RANGE, format!("bytes={range_start}-{req_end}"));
     if let Some(validator) = resume_validator {
         request = request.header(IF_RANGE, validator);
     }
@@ -777,9 +1110,8 @@ async fn download_segment_once(
     if response.status() != StatusCode::PARTIAL_CONTENT {
         return Err(http_status_error(response.status()));
     }
-    // The 206 must cover exactly the requested range; a CDN answering with a
-    // different window would otherwise be written to the wrong offsets and
-    // silently corrupt the file.
+    // The 206 must cover the exact range requested on the wire; a CDN answering
+    // with a different window would otherwise be written to the wrong offsets.
     let content_range = response
         .headers()
         .get(CONTENT_RANGE)
@@ -787,26 +1119,57 @@ async fn download_segment_once(
         .and_then(parse_content_range);
     match content_range {
         Some((start, end, Some(response_total)))
-            if start == range_start && end == segment.end_byte && response_total == total => {}
+            if start == range_start && end == req_end && response_total == total => {}
         other => {
             return Err(FluxionError::new(
                 FluxionErrorKind::Network,
                 format!(
-                    "server returned mismatched Content-Range (requested bytes {}-{}, got {:?})",
-                    range_start, segment.end_byte, other
+                    "server returned mismatched Content-Range (requested bytes {range_start}-{req_end}, got {other:?})"
                 ),
             ));
         }
     }
-    let mut offset = range_start;
+    let wire_requested_len = req_end - range_start + 1;
+    let mut wire_received = 0_u64;
+    let mut buf_offset = range_start;
+    let mut write_buf = Vec::with_capacity(SEGMENT_WRITE_BUFFER_SIZE);
     let mut stream = response.bytes_stream();
     loop {
-        let next = match cancellable(&control, stream.next()).await {
-            Ok(next) => next,
+        let next = match cancellable(
+            &control,
+            tokio::time::timeout(CHUNK_IDLE_TIMEOUT, stream.next()),
+        )
+        .await
+        {
+            Ok(Ok(next)) => next,
+            Ok(Err(_idle_timeout)) => {
+                let _ = flush_segment_buffer(
+                    &writer,
+                    segment,
+                    &mut buf_offset,
+                    &mut write_buf,
+                    &downloaded,
+                )
+                .await;
+                let _ = coordinator
+                    .persist_segment(&ctx, task_id, segment, &bounds)
+                    .await;
+                return Err(FluxionError::new(
+                    FluxionErrorKind::Network,
+                    "segment read stalled for 20s; reconnecting",
+                ));
+            }
             Err(cancelled) => {
-                // Persist progress before surfacing the cancellation.
-                ctx.storage
-                    .update_http_segment(task_id, segment.clone())
+                let _ = flush_segment_buffer(
+                    &writer,
+                    segment,
+                    &mut buf_offset,
+                    &mut write_buf,
+                    &downloaded,
+                )
+                .await;
+                coordinator
+                    .persist_segment(&ctx, task_id, segment, &bounds)
                     .await?;
                 return Err(cancelled);
             }
@@ -814,60 +1177,136 @@ async fn download_segment_once(
         let Some(chunk) = next else {
             break;
         };
-        let chunk = chunk.map_err(network_error)?;
-        // Never write past the segment boundary, even if the server sends
-        // extra bytes — that would clobber a neighbouring segment's data.
-        if segment.downloaded_bytes + chunk.len() as u64 > segment_len {
-            ctx.storage
-                .update_http_segment(task_id, segment.clone())
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                let _ = flush_segment_buffer(
+                    &writer,
+                    segment,
+                    &mut buf_offset,
+                    &mut write_buf,
+                    &downloaded,
+                )
+                .await;
+                let _ = coordinator
+                    .persist_segment(&ctx, task_id, segment, &bounds)
+                    .await;
+                return Err(network_error(error));
+            }
+        };
+        // Never accept more bytes from the wire than the HTTP Range asked for.
+        if wire_received + chunk.len() as u64 > wire_requested_len {
+            let _ = flush_segment_buffer(
+                &writer,
+                segment,
+                &mut buf_offset,
+                &mut write_buf,
+                &downloaded,
+            )
+            .await;
+            coordinator
+                .persist_segment(&ctx, task_id, segment, &bounds)
                 .await?;
             return Err(FluxionError::new(
                 FluxionErrorKind::Network,
                 "server sent more bytes than the requested range",
             ));
         }
-        control.acquire_download(chunk.len() as u64).await;
-        if control.is_cancelled() {
-            ctx.storage
-                .update_http_segment(task_id, segment.clone())
-                .await?;
-            return Err(FluxionError::cancelled());
-        }
-        writer.write_at(offset, &chunk).await?;
-        offset += chunk.len() as u64;
-        segment.downloaded_bytes += chunk.len() as u64;
-        if segment.downloaded_bytes.saturating_sub(last_persisted)
-            >= SEGMENT_PROGRESS_PERSIST_INTERVAL
-        {
-            ctx.storage
-                .update_http_segment(task_id, segment.clone())
-                .await?;
-            last_persisted = segment.downloaded_bytes;
-        }
-        let current = {
-            let mut downloaded = downloaded.lock().await;
-            *downloaded += chunk.len() as u64;
-            *downloaded
+        wire_received += chunk.len() as u64;
+
+        let (take, reached_end) = {
+            let mut guard = bounds.lock().expect("segment bounds poisoned");
+            if guard.accepted_offset > guard.end_byte {
+                (0_usize, true)
+            } else {
+                let max_needed = guard.end_byte - guard.accepted_offset + 1;
+                let take = (chunk.len() as u64).min(max_needed) as usize;
+                guard.accepted_offset += take as u64;
+                let reached_end = guard.accepted_offset > guard.end_byte;
+                (take, reached_end)
+            }
         };
-        emit_progress(&ctx, throttle, task_id, current, 0, Some(total), false).await;
+
+        if take > 0 {
+            control.acquire_download(take as u64).await;
+            if control.is_cancelled() {
+                bounds
+                    .lock()
+                    .expect("segment bounds poisoned")
+                    .accepted_offset -= take as u64;
+                let _ = flush_segment_buffer(
+                    &writer,
+                    segment,
+                    &mut buf_offset,
+                    &mut write_buf,
+                    &downloaded,
+                )
+                .await;
+                coordinator
+                    .persist_segment(&ctx, task_id, segment, &bounds)
+                    .await?;
+                return Err(FluxionError::cancelled());
+            }
+
+            write_buf.extend_from_slice(&chunk[..take]);
+            let current = downloaded.fetch_add(take as u64, Ordering::Relaxed) + take as u64;
+
+            if write_buf.len() >= SEGMENT_WRITE_BUFFER_SIZE {
+                flush_segment_buffer(
+                    &writer,
+                    segment,
+                    &mut buf_offset,
+                    &mut write_buf,
+                    &downloaded,
+                )
+                .await?;
+                if segment.downloaded_bytes.saturating_sub(last_persisted)
+                    >= SEGMENT_PROGRESS_PERSIST_INTERVAL
+                {
+                    coordinator
+                        .persist_segment(&ctx, task_id, segment, &bounds)
+                        .await?;
+                    last_persisted = segment.downloaded_bytes;
+                }
+            }
+            emit_progress(&ctx, throttle, task_id, current, 0, Some(total), false).await;
+        }
+
+        if reached_end {
+            break;
+        }
     }
+
+    flush_segment_buffer(
+        &writer,
+        segment,
+        &mut buf_offset,
+        &mut write_buf,
+        &downloaded,
+    )
+    .await?;
+
+    let expected_len = {
+        let guard = bounds.lock().expect("segment bounds poisoned");
+        guard.end_byte - segment.start_byte + 1
+    };
     // A stream that ends cleanly but short (server clamped the range, file
     // shrank, proxy cut the body) must NOT mark the segment complete.
-    if segment.downloaded_bytes != segment_len {
-        ctx.storage
-            .update_http_segment(task_id, segment.clone())
+    if segment.downloaded_bytes != expected_len {
+        coordinator
+            .persist_segment(&ctx, task_id, segment, &bounds)
             .await?;
         return Err(FluxionError::new(
             FluxionErrorKind::Network,
             format!(
                 "segment ended early: got {} of {} bytes",
-                segment.downloaded_bytes, segment_len
+                segment.downloaded_bytes, expected_len
             ),
         ));
     }
     segment.state = HttpSegmentState::Completed;
-    ctx.storage
-        .update_http_segment(task_id, segment.clone())
+    coordinator
+        .persist_segment(&ctx, task_id, segment, &bounds)
         .await?;
     Ok(())
 }

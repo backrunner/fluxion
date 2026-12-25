@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fluxion High-Speed Download"
+  short_description: "Multi-threaded high-speed downloads via Fluxion MCP or CLI"
+  default_prompt: "Use $fluxion-download to download files at full network speed with multi-threaded connections and checksum verification."

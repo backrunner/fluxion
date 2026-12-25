@@ -25,6 +25,7 @@ struct Handler {
     offsets: Arc<Mutex<Vec<u64>>>,
     key: russh::keys::PublicKey,
     stall: bool,
+    max_read_reply: Option<usize>,
 }
 struct Ssh {
     handler: Handler,
@@ -149,9 +150,12 @@ impl russh_sftp::server::Handler for Handler {
         if offset >= self.body.len() {
             return Err(StatusCode::Eof);
         }
+        let capped_len = self
+            .max_read_reply
+            .map_or(len as usize, |cap| (len as usize).min(cap));
         Ok(Data {
             id,
-            data: self.body[offset..(offset + len as usize).min(self.body.len())].to_vec(),
+            data: self.body[offset..(offset + capped_len).min(self.body.len())].to_vec(),
         })
     }
     async fn close(&mut self, id: u32, _: String) -> Result<Status, StatusCode> {
@@ -175,6 +179,15 @@ impl Drop for Server {
 }
 impl Server {
     async fn new(body: Arc<Vec<u8>>, client_key: &PrivateKey, stall: bool) -> Self {
+        Self::new_with_cap(body, client_key, stall, None).await
+    }
+
+    async fn new_with_cap(
+        body: Arc<Vec<u8>>,
+        client_key: &PrivateKey,
+        stall: bool,
+        max_read_reply: Option<usize>,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let offsets = Arc::new(Mutex::new(vec![]));
@@ -183,6 +196,7 @@ impl Server {
             offsets: offsets.clone(),
             key: client_key.public_key().clone(),
             stall,
+            max_read_reply,
         };
         let config = Arc::new(russh::server::Config {
             keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()],
@@ -377,4 +391,40 @@ async fn pause_interrupts_a_stalled_sftp_read() {
         TaskState::Paused
     );
     assert!(!dir.path().join("fixture.bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipelined_reads_reassemble_short_unaligned_server_packets_in_exact_order() {
+    // 1 MiB file served with unaligned 19,997-byte short SFTP data replies across
+    // the 32-way in-flight read pipeline.
+    let bytes = Arc::new(
+        (0..1024 * 1024)
+            .map(|i| ((i * 37 + i / 97) % 253) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let server = Server::new_with_cap(bytes.clone(), &key, false, Some(19_997)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = core(dir.path()).await;
+    let id = core
+        .create_task(input(&server, dir.path(), None, Some("fixture-password")))
+        .await
+        .unwrap();
+    core.start_task(id).await.unwrap();
+    let detail = terminal(&core, id).await;
+    assert_eq!(
+        detail.task.state,
+        TaskState::Completed,
+        "{:?}",
+        detail.task.error
+    );
+    let written = tokio::fs::read(dir.path().join("fixture.bin"))
+        .await
+        .unwrap();
+    assert_eq!(written.len(), bytes.len());
+    assert_eq!(written, *bytes);
+    assert!(
+        server.offsets.lock().unwrap().len() >= 16,
+        "expected pipelined + continuation reads"
+    );
 }

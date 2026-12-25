@@ -94,25 +94,33 @@ def main():
             if not os.environ.get(key):
                 parser.error(f'{key} is required for notarization')
     profile = 'release' if args.release else 'debug'
-    env = dict(os.environ, FLUXION_VERSION=args.version, FLUXION_CHANNEL=args.channel)
+    target_root = Path(os.environ.get('CARGO_TARGET_DIR') or (ROOT / 'target'))
+    env = dict(
+        os.environ,
+        CARGO_TARGET_DIR=str(target_root),
+        FLUXION_VERSION=args.version,
+        FLUXION_CHANNEL=args.channel,
+    )
     targets = ['aarch64-apple-darwin', 'x86_64-apple-darwin'] if args.universal else [None]
     binaries = []
     browser_hosts = []
+    cli_binaries = []
     for target in targets:
-        cargo = ['cargo', 'build', '--locked', '-p', 'fluxion-app']
+        cargo = ['cargo', 'build', '--locked', '--bin', 'fluxion-app']
         if store:
             cargo += ['--features', 'fluxion-app/app-store']
         else:
-            cargo += ['-p', 'fluxion-browser']
+            cargo += ['--bin', 'fluxion-browser-host', '--bin', 'fluxion']
         if args.release:
             cargo.append('--release')
         if target:
             cargo += ['--target', target]
         if not args.skip_build:
             run(*cargo, env=env)
-        binaries.append(ROOT / 'target' / (target or '') / profile / 'fluxion-app')
+        binaries.append(target_root / (target or '') / profile / 'fluxion-app')
         if not store:
-            browser_hosts.append(ROOT / 'target' / (target or '') / profile / 'fluxion-browser-host')
+            browser_hosts.append(target_root / (target or '') / profile / 'fluxion-browser-host')
+            cli_binaries.append(target_root / (target or '') / profile / 'fluxion')
     output = ROOT / 'target' / ('universal-apple-darwin' if args.universal else 'native') / profile / ('app-store' if store else 'bundle')
     app = output / ('Fluxion Preview.app' if args.preview else 'Fluxion.app')
     if app.exists():
@@ -127,11 +135,14 @@ def main():
     else:
         shutil.copy2(binaries[0], executable)
     browser_host = macos / 'fluxion-browser-host'
+    cli_executable = macos / 'fluxion'
     if not store:
         if args.universal:
             run('lipo', '-create', *(str(p) for p in browser_hosts), '-output', str(browser_host))
+            run('lipo', '-create', *(str(p) for p in cli_binaries), '-output', str(cli_executable))
         else:
             shutil.copy2(browser_hosts[0], browser_host)
+            shutil.copy2(cli_binaries[0], cli_executable)
         shutil.copytree(ROOT / 'browser-extension', resources / 'browser-extension',
                     ignore=shutil.ignore_patterns('*.test.mjs'))
     shutil.copy2(ROOT / 'desktop/assets/app/icon.icns', resources / 'icon.icns')
@@ -163,7 +174,8 @@ def main():
     if identity != '-':
         command += ['--options', 'runtime', '--timestamp']
     if not store:
-        run(*command, str(browser_host))
+        for helper in [browser_host, cli_executable]:
+            run(*command, str(helper))
     if store:
         entitlements = plistlib.loads((ROOT / 'desktop/app-store/Fluxion.entitlements').read_bytes())
         entitlements.update(identity_settings)

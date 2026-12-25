@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "fluxion": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/run-fluxion-mcp.sh",
+      "args": []
+    }
+  }
+}

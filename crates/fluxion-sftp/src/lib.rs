@@ -1,18 +1,31 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fluxion_core::{
     DownloadEngine, DownloadKind, EngineContext, EngineExit, FluxionError, FluxionErrorKind,
     PreparedTask, Result, SECRET_SFTP_SOURCE_URL, SftpTaskConfig, TaskControl, TaskKind,
 };
+use futures::stream::{FuturesOrdered, StreamExt};
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
-use russh_sftp::client::SftpSession;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use russh_sftp::{
+    client::{Config as SftpClientConfig, RawSftpSession, rawsession::Limits as SftpLimits},
+    protocol::{FileAttributes, OpenFlags, StatusCode},
+};
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
-const BUFFER_SIZE: usize = 128 * 1024;
+const BUFFER_SIZE: usize = 256 * 1024;
+/// Default SFTP read size when the server does not advertise `limits@openssh.com`.
+/// 64 KiB is universally supported across OpenSSH, libssh, Go, and Rust SFTP servers.
+const DEFAULT_SFTP_READ_CHUNK: u32 = 64 * 1024;
+const MAX_SFTP_PACKET_LEN: u32 = 256 * 1024;
+/// Number of concurrent `SSH_FXP_READ` requests kept in flight to saturate
+/// high-BDP WAN SSH links (up to 32 * 255 KiB ≈ 8 MiB in flight).
+const SFTP_PIPELINE_DEPTH: usize = 32;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 
 pub struct SftpEngine {
     known_hosts: PathBuf,
@@ -120,9 +133,19 @@ async fn run_sftp_download(
         port: addr.1,
         known_hosts: known_hosts.into(),
     };
+    let ssh_config = Arc::new(client::Config {
+        // 16 MiB SSH channel flow-control window + 256 KiB packet size + TCP_NODELAY
+        // eliminates Nagle 40ms stalls and channel window starvation on high-BDP links.
+        window_size: 16 * 1024 * 1024,
+        maximum_packet_size: MAX_SFTP_PACKET_LEN,
+        channel_buffer_size: 1024,
+        nodelay: true,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..Default::default()
+    });
     let mut session = control
         .network_io(async {
-            client::connect(Arc::new(client::Config::default()), addr, handler)
+            client::connect(ssh_config, addr, handler)
                 .await
                 .map_err(sftp_error)
         })
@@ -147,20 +170,48 @@ async fn run_sftp_download(
                 .map_err(sftp_error)
         })
         .await?;
-    let sftp = control
-        .network_io(async {
-            SftpSession::new(channel.into_stream())
-                .await
-                .map_err(sftp_client_error)
-        })
+    let mut raw_sftp = RawSftpSession::new_with_config(
+        channel.into_stream(),
+        SftpClientConfig {
+            max_packet_len: MAX_SFTP_PACKET_LEN,
+            max_concurrent_writes: 16,
+            request_timeout_secs: 30,
+        },
+    );
+    let version = control
+        .network_io(async { raw_sftp.init().await.map_err(sftp_client_error) })
         .await?;
+    let mut read_chunk_len = DEFAULT_SFTP_READ_CHUNK;
+    if version
+        .extensions
+        .get("limits@openssh.com")
+        .is_some_and(|ver| ver == "1")
+        && let Ok(ext) = control
+            .network_io(async { raw_sftp.limits().await.map_err(sftp_client_error) })
+            .await
+    {
+        let limits = SftpLimits::from(ext);
+        raw_sftp.set_limits(limits);
+        let max_pkt = limits
+            .packet_len
+            .unwrap_or(u64::from(MAX_SFTP_PACKET_LEN))
+            .min(u64::from(MAX_SFTP_PACKET_LEN));
+        let max_read = limits
+            .read_len
+            .unwrap_or(max_pkt.saturating_sub(32))
+            .min(max_pkt.saturating_sub(32))
+            .clamp(16 * 1024, u64::from(MAX_SFTP_PACKET_LEN - 32));
+        read_chunk_len = max_read as u32;
+    }
+    let sftp = Arc::new(raw_sftp);
     let total = control
         .network_io(async {
-            sftp.metadata(remote_path.clone())
+            sftp.stat(remote_path.clone())
                 .await
                 .map_err(sftp_client_error)
         })
         .await?
+        .attrs
         .size;
     let existing = existing_len(&part).await?;
     if let Some(total) = total
@@ -171,66 +222,213 @@ async fn run_sftp_download(
             format!("partial SFTP file is larger than remote file: {existing} > {total}"),
         ));
     }
-    let mut remote = control
-        .network_io(async { sftp.open(remote_path).await.map_err(sftp_client_error) })
-        .await?;
-    if existing > 0 {
-        control
-            .network_io(async {
-                remote
-                    .seek(std::io::SeekFrom::Start(existing))
-                    .await
-                    .map_err(FluxionError::from)
-            })
-            .await?;
-    }
-    let mut local = tokio::fs::OpenOptions::new()
+    let handle = control
+        .network_io(async {
+            sftp.open(remote_path, OpenFlags::READ, FileAttributes::empty())
+                .await
+                .map_err(sftp_client_error)
+        })
+        .await?
+        .handle;
+    let raw_local = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&part)
         .await?;
+    let mut local = tokio::io::BufWriter::with_capacity(BUFFER_SIZE, raw_local);
     let mut downloaded = existing;
-    let mut buffer = vec![0_u8; BUFFER_SIZE];
-    loop {
-        if control.is_cancelled() {
-            local.flush().await?;
-            return Err(FluxionError::cancelled());
+    let mut last_progress = Instant::now() - PROGRESS_INTERVAL;
+
+    if let Some(total_bytes) = total {
+        // Sliding-window pipelined reads (`SFTP_PIPELINE_DEPTH` requests in flight)
+        // drained strictly in byte order via `FuturesOrdered`, keeping `.fluxionpart`
+        // 100% contiguous on disk at every instant for safe pause/crash resume.
+        let mut next_req_offset = existing;
+        let mut pipeline = FuturesOrdered::new();
+        while pipeline.len() < SFTP_PIPELINE_DEPTH && next_req_offset < total_bytes {
+            let len = (total_bytes - next_req_offset).min(u64::from(read_chunk_len)) as u32;
+            pipeline.push_back(read_sftp_exact_slice(
+                sftp.clone(),
+                handle.clone(),
+                next_req_offset,
+                len,
+            ));
+            next_req_offset += u64::from(len);
         }
-        let read = match control
-            .network_io(async { remote.read(&mut buffer).await.map_err(FluxionError::from) })
-            .await
-        {
-            Ok(read) => read,
-            Err(error) => {
+
+        while downloaded < total_bytes {
+            if control.is_cancelled() {
+                drop(pipeline);
                 local.flush().await?;
-                return Err(error);
+                let _ = tokio::time::timeout(Duration::from_secs(1), sftp.close(handle)).await;
+                let _ = sftp.close_session();
+                return Err(FluxionError::cancelled());
             }
-        };
-        if read == 0 {
-            break;
+            let chunk_res = match control
+                .network_io(async {
+                    pipeline.next().await.unwrap_or_else(|| {
+                        Err(FluxionError::new(
+                            FluxionErrorKind::Network,
+                            "SFTP read pipeline ended before reaching expected file size",
+                        ))
+                    })
+                })
+                .await
+            {
+                Ok(data) => data,
+                Err(error) => {
+                    drop(pipeline);
+                    local.flush().await?;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), sftp.close(handle)).await;
+                    let _ = sftp.close_session();
+                    return Err(error);
+                }
+            };
+
+            if next_req_offset < total_bytes {
+                let len = (total_bytes - next_req_offset).min(u64::from(read_chunk_len)) as u32;
+                pipeline.push_back(read_sftp_exact_slice(
+                    sftp.clone(),
+                    handle.clone(),
+                    next_req_offset,
+                    len,
+                ));
+                next_req_offset += u64::from(len);
+            }
+
+            control.acquire_download(chunk_res.len() as u64).await;
+            if control.is_cancelled() {
+                drop(pipeline);
+                local.flush().await?;
+                let _ = tokio::time::timeout(Duration::from_secs(1), sftp.close(handle)).await;
+                let _ = sftp.close_session();
+                return Err(FluxionError::cancelled());
+            }
+            local.write_all(&chunk_res).await?;
+            downloaded += chunk_res.len() as u64;
+            throttled_progress(
+                ctx,
+                task.task.id,
+                downloaded,
+                Some(total_bytes),
+                &mut last_progress,
+                false,
+            )
+            .await?;
         }
-        control.acquire_download(read as u64).await;
-        if control.is_cancelled() {
-            local.flush().await?;
-            return Err(FluxionError::cancelled());
+    } else {
+        // Fallback for streams/special files whose remote size is unknown.
+        loop {
+            if control.is_cancelled() {
+                local.flush().await?;
+                let _ = tokio::time::timeout(Duration::from_secs(1), sftp.close(handle)).await;
+                let _ = sftp.close_session();
+                return Err(FluxionError::cancelled());
+            }
+            let read_res = control
+                .network_io(async {
+                    match sftp.read(handle.clone(), downloaded, read_chunk_len).await {
+                        Ok(pkt) => Ok(Some(pkt.data)),
+                        Err(russh_sftp::client::error::Error::Status(st))
+                            if st.status_code == StatusCode::Eof =>
+                        {
+                            Ok(None)
+                        }
+                        Err(err) => Err(sftp_client_error(err)),
+                    }
+                })
+                .await;
+            let data = match read_res {
+                Ok(Some(data)) if !data.is_empty() => data,
+                Ok(_) => break,
+                Err(error) => {
+                    local.flush().await?;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), sftp.close(handle)).await;
+                    let _ = sftp.close_session();
+                    return Err(error);
+                }
+            };
+            control.acquire_download(data.len() as u64).await;
+            if control.is_cancelled() {
+                local.flush().await?;
+                let _ = tokio::time::timeout(Duration::from_secs(1), sftp.close(handle)).await;
+                let _ = sftp.close_session();
+                return Err(FluxionError::cancelled());
+            }
+            local.write_all(&data).await?;
+            downloaded += data.len() as u64;
+            throttled_progress(
+                ctx,
+                task.task.id,
+                downloaded,
+                total,
+                &mut last_progress,
+                false,
+            )
+            .await?;
         }
-        local.write_all(&buffer[..read]).await?;
-        downloaded += read as u64;
-        throttled_progress(ctx, task.task.id, downloaded, total, false).await?;
     }
+
     local.flush().await?;
     control
-        .network_io(async { remote.shutdown().await.map_err(FluxionError::from) })
+        .network_io(async { sftp.close(handle).await.map_err(sftp_client_error) })
         .await?;
-    control
-        .network_io(async { sftp.close().await.map_err(sftp_client_error) })
-        .await?;
-    throttled_progress(ctx, task.task.id, downloaded, total, true).await?;
+    let _ = sftp.close_session();
+    throttled_progress(
+        ctx,
+        task.task.id,
+        downloaded,
+        total,
+        &mut last_progress,
+        true,
+    )
+    .await?;
     validate_size(&part, total).await?;
     tokio::fs::rename(part, &output).await?;
     Ok(EngineExit::Completed {
         file_path: Some(output),
     })
+}
+
+/// Read an exact `[offset .. offset + expected_len)` slice from `RawSftpSession`,
+/// transparently issuing continuation reads if the server returns a short `SSH_FXP_DATA`.
+async fn read_sftp_exact_slice(
+    sftp: Arc<RawSftpSession>,
+    handle: String,
+    offset: u64,
+    expected_len: u32,
+) -> Result<Vec<u8>> {
+    let pkt = sftp
+        .read(handle.clone(), offset, expected_len)
+        .await
+        .map_err(sftp_client_error)?;
+    if pkt.data.len() == expected_len as usize {
+        return Ok(pkt.data);
+    }
+    if pkt.data.is_empty() {
+        return Err(FluxionError::new(
+            FluxionErrorKind::Network,
+            format!("unexpected empty SFTP data packet at offset {offset}"),
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_len as usize);
+    out.extend_from_slice(&pkt.data);
+    while out.len() < expected_len as usize {
+        let rem = expected_len - out.len() as u32;
+        let cur = offset + out.len() as u64;
+        let more = sftp
+            .read(handle.clone(), cur, rem)
+            .await
+            .map_err(sftp_client_error)?;
+        if more.data.is_empty() {
+            return Err(FluxionError::new(
+                FluxionErrorKind::Network,
+                format!("unexpected SFTP EOF at offset {cur} (expected {expected_len} bytes)"),
+            ));
+        }
+        out.extend_from_slice(&more.data);
+    }
+    Ok(out)
 }
 
 async fn authenticate_sftp(
@@ -483,9 +681,11 @@ async fn throttled_progress(
     task_id: fluxion_core::TaskId,
     downloaded: u64,
     total: Option<u64>,
+    last_progress: &mut Instant,
     force: bool,
 ) -> Result<()> {
-    if force || downloaded % (1024 * 1024) < BUFFER_SIZE as u64 {
+    if force || last_progress.elapsed() >= PROGRESS_INTERVAL {
+        *last_progress = Instant::now();
         ctx.progress(task_id, downloaded, 0, total).await?;
     }
     Ok(())

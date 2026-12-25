@@ -1,13 +1,27 @@
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use tokio::sync::Mutex;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SharedRateLimiter {
-    inner: Arc<Mutex<RateLimiterState>>,
+    inner: Arc<RateLimiterInner>,
+}
+
+struct RateLimiterInner {
+    unlimited: AtomicBool,
+    state: Mutex<RateLimiterState>,
+}
+
+impl Default for SharedRateLimiter {
+    fn default() -> Self {
+        Self::with_limit(None)
+    }
 }
 
 #[derive(Debug)]
@@ -39,20 +53,31 @@ impl SharedRateLimiter {
     pub fn with_limit(bytes_per_second: Option<u64>) -> Self {
         let limit = normalize(bytes_per_second);
         Self {
-            inner: Arc::new(Mutex::new(RateLimiterState {
-                limit,
-                available: limit.unwrap_or(0) as f64,
-                last_refill: Instant::now(),
-            })),
+            inner: Arc::new(RateLimiterInner {
+                unlimited: AtomicBool::new(limit.is_none()),
+                state: Mutex::new(RateLimiterState {
+                    limit,
+                    available: limit.unwrap_or(0) as f64,
+                    last_refill: Instant::now(),
+                }),
+            }),
         }
     }
 
+    #[inline]
+    pub fn is_unlimited(&self) -> bool {
+        self.inner.unlimited.load(Ordering::Acquire)
+    }
+
     pub async fn update_limit(&self, bytes_per_second: Option<u64>) {
-        let mut state = self.inner.lock().await;
+        let mut state = self.inner.state.lock().await;
         state.refill();
         let limit = normalize(bytes_per_second);
         state.limit = limit;
         state.available = limit.unwrap_or(u64::MAX) as f64;
+        self.inner
+            .unlimited
+            .store(limit.is_none(), Ordering::Release);
     }
 
     /// Token-bucket acquire with debt: a request larger than the bucket
@@ -60,9 +85,12 @@ impl SharedRateLimiter {
     /// subsequent acquires wait out the deficit. This keeps the average rate
     /// at the limit without ever livelocking on oversized network chunks.
     pub async fn acquire(&self, bytes: u64) {
+        if self.is_unlimited() || bytes == 0 {
+            return;
+        }
         loop {
             let sleep_for = {
-                let mut state = self.inner.lock().await;
+                let mut state = self.inner.state.lock().await;
                 match state.limit {
                     None => return,
                     Some(limit) => {

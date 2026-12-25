@@ -21,6 +21,7 @@ def inspect(app, submission=False):
     privacy = plistlib.loads((resources / 'PrivacyInfo.xcprivacy').read_bytes())
     assert privacy['NSPrivacyTracking'] is False, 'Unexpected tracking declaration'
     assert not (contents / 'MacOS/fluxion-browser-host').exists(), 'External browser host is included'
+    assert not (contents / 'MacOS/fluxion').exists(), 'External CLI is included'
     assert not (resources / 'browser-extension').exists(), 'External browser extension is included'
     executable = contents / 'MacOS' / info['CFBundleExecutable']
     binary = executable.read_bytes()

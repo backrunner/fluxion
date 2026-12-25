@@ -167,6 +167,42 @@ impl Backend {
             } else {
                 None
             };
+            #[cfg(not(feature = "app-store"))]
+            let app_ipc = if (data == data_dir() && std::env::var_os("FLUXION_DATA_DIR").is_none())
+                || std::env::var_os("FLUXION_APP_SOCKET").is_some()
+            {
+                let ipc_socket = fluxion_runtime::ipc::default_app_socket_path();
+                match fluxion_runtime::ipc::listen_private(ipc_socket.clone()).await {
+                    Ok(listener) => {
+                        let ipc_core = core.clone();
+                        let refresh_core = core.clone();
+                        let refresh_tx = tx.clone();
+                        let hook: fluxion_runtime::ipc::MutationHook = Arc::new(move || {
+                            let core = refresh_core.clone();
+                            let tx = refresh_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = snapshot(&core, &tx).await;
+                            });
+                        });
+                        Some((
+                            ipc_socket,
+                            tokio::spawn(async move {
+                                let _ = fluxion_runtime::ipc::serve_listener(
+                                    listener,
+                                    ipc_core,
+                                    fluxion_runtime::ipc::BackendKind::DesktopApp,
+                                    None,
+                                    Some(hook),
+                                )
+                                .await;
+                            }),
+                        ))
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             let mut preview_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
             let mut check_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -271,6 +307,12 @@ impl Backend {
                 task.abort();
                 let _ = task.await;
                 let _ = tokio::fs::remove_file(fluxion_browser::socket_path()).await;
+            }
+            #[cfg(not(feature = "app-store"))]
+            if let Some((ipc_socket, task)) = app_ipc {
+                task.abort();
+                let _ = task.await;
+                let _ = tokio::fs::remove_file(ipc_socket).await;
             }
             let _ = core.pause_all().await;
             forward.abort();

@@ -91,8 +91,13 @@ pub async fn probe(
         return Ok(probe);
     }
     if response.status() == StatusCode::PARTIAL_CONTENT {
-        let confirmed_total = response
-            .headers()
+        let headers = response.headers().clone();
+        // Drain the 1-byte probe body so hyper can return this warm TCP/TLS
+        // connection directly to the keep-alive pool for segment workers.
+        if response.content_length().is_some_and(|len| len <= 64) {
+            let _ = response.bytes().await;
+        }
+        let confirmed_total = headers
             .get(CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             .and_then(parse_content_range)
@@ -105,14 +110,14 @@ pub async fn probe(
             // Only a confirmed 206 with a determinable length enables
             // segmented download (requirements §4.2).
             supports_ranges: confirmed_total.is_some(),
-            file_name: file_name_from_headers(response.headers()).or_else(|| {
+            file_name: file_name_from_headers(&headers).or_else(|| {
                 head_probe
                     .as_ref()
                     .and_then(|probe| probe.file_name.clone())
             }),
-            etag: header_string(response.headers(), "etag")
+            etag: header_string(&headers, "etag")
                 .or_else(|| head_probe.as_ref().and_then(|probe| probe.etag.clone())),
-            last_modified: header_string(response.headers(), "last-modified").or_else(|| {
+            last_modified: header_string(&headers, "last-modified").or_else(|| {
                 head_probe
                     .as_ref()
                     .and_then(|probe| probe.last_modified.clone())

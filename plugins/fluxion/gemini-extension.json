@@ -1,0 +1,11 @@
+{
+  "name": "fluxion",
+  "version": "0.1.0",
+  "mcpServers": {
+    "fluxion": {
+      "command": "${extensionPath}/scripts/run-fluxion-mcp.sh",
+      "args": []
+    }
+  },
+  "contextFileName": "rules/AGENTS.md"
+}

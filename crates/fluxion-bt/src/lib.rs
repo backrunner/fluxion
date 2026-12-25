@@ -1,12 +1,14 @@
 use async_trait::async_trait;
 use fluxion_core::{
-    AntiLeechConfig, BtFileState, BtSource, BtStateSnapshot, BtTaskConfig, DownloadEngine,
-    DownloadKind, EngineContext, EngineExit, EngineStateProvider, FluxionError, FluxionErrorKind,
-    IpFilterConfig, MagnetPreview, MagnetPreviewFile, PreparedTask, Result, SECRET_BT_MAGNET,
-    SECRET_BT_TRACKER_PREFIX, TaskControl, TaskKind, TaskRateLimit, TaskState, apply_ip_filter,
+    AntiLeechConfig, BtFileState, BtSource, BtStateSnapshot, BtTaskConfig, CoreEvent,
+    DownloadEngine, DownloadKind, EngineContext, EngineExit, EngineStateProvider, FluxionError,
+    FluxionErrorKind, IpFilterConfig, MagnetPreview, MagnetPreviewFile, PreparedTask, Result,
+    SECRET_BT_MAGNET, SECRET_BT_TRACKER_PREFIX, TaskControl, TaskKind, TaskRateLimit, TaskState,
+    apply_ip_filter,
 };
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, Session, api::TorrentIdOrHash,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, Api, ListenerMode, ListenerOptions,
+    PeerConnectionOptions, Session, api::TorrentIdOrHash,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,10 +29,20 @@ async fn shared_session() -> Result<&'static Arc<Session>> {
             // torrent (and magnet preview) passes an explicit output_folder.
             let base = std::env::temp_dir().join("fluxion-bt-session");
             tokio::fs::create_dir_all(&base).await?;
+            let blocking_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() * 2).clamp(16, 64))
+                .unwrap_or(16);
             Session::new_with_opts(
                 base,
                 librqbit::SessionOptions {
-                    listen: Some(librqbit::ListenerOptions::default()),
+                    // Enable both TCP and uTP (BEP-29) plus UPnP router port
+                    // forwarding so Fluxion is actively connectable and reaches
+                    // uTP-only / NAT-traversed peers across the swarm.
+                    listen: Some(ListenerOptions {
+                        mode: ListenerMode::TcpAndUtp,
+                        enable_upnp_port_forwarding: true,
+                        ..Default::default()
+                    }),
                     // Core owns task recovery. Avoid librqbit's independent
                     // home-directory DHT cache, which is outside store authority.
                     dht: Some(librqbit::DhtSessionConfig {
@@ -38,6 +50,9 @@ async fn shared_session() -> Result<&'static Arc<Session>> {
                         ..Default::default()
                     }),
                     persistence: None,
+                    concurrent_init_limit: Some(8),
+                    runtime_worker_threads: Some(blocking_threads),
+                    peer_limit: Some(BtTaskConfig::DEFAULT_MAX_CONNECTIONS as usize),
                     ..Default::default()
                 },
             )
@@ -144,35 +159,71 @@ impl BtEngine {
         handle: &RqbitDownload,
     ) -> Result<EngineExit> {
         sync_session_rate_limits(ctx, handle).await?;
+        let mut events_rx = ctx.events.subscribe();
         // Register the live handle as a state provider so the UI can query
         // file/piece state while the task is running (or seeding).
         let provider: Arc<dyn EngineStateProvider> = Arc::new(handle.clone());
         ctx.register_state_provider(task.task.id, provider).await;
+        let cancellation = control.cancellation_token();
+        let mut last_reported: Option<(u64, u64, u64)> = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(400));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            if let Err(error) = sync_session_rate_limits(ctx, handle).await {
-                tracing::warn!(task_id = ?task.task.id, ?error, "failed to refresh BitTorrent global limits");
-            }
             let stats = handle.stats();
             if let Some(error) = stats.error.clone() {
                 return Err(FluxionError::new(FluxionErrorKind::Network, error));
             }
-            ctx.progress(
-                task.task.id,
+            let current_tuple = (
                 stats.progress_bytes,
                 stats.uploaded_bytes,
-                Some(stats.total_bytes),
-            )
-            .await?;
+                stats.total_bytes,
+            );
+            if last_reported != Some(current_tuple) {
+                ctx.progress(
+                    task.task.id,
+                    stats.progress_bytes,
+                    stats.uploaded_bytes,
+                    Some(stats.total_bytes),
+                )
+                .await?;
+                last_reported = Some(current_tuple);
+            }
             if stats.finished {
                 break;
             }
             if control.is_cancelled() {
                 return Err(FluxionError::cancelled());
             }
-            let cancellation = control.cancellation_token();
             tokio::select! {
-                _ = cancellation.cancelled() => {},
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = cancellation.cancelled() => {
+                    return Err(FluxionError::cancelled());
+                }
+                completed = handle.handle.wait_until_completed() => {
+                    completed.map_err(bt_error)?;
+                    let final_stats = handle.stats();
+                    ctx.progress(
+                        task.task.id,
+                        final_stats.progress_bytes,
+                        final_stats.uploaded_bytes,
+                        Some(final_stats.total_bytes),
+                    )
+                    .await?;
+                    break;
+                }
+                event = events_rx.recv() => {
+                    match event {
+                        Ok(CoreEvent::SettingsChanged(settings)) => {
+                            apply_session_rate_limits(handle, &settings);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            if let Err(error) = sync_session_rate_limits(ctx, handle).await {
+                                tracing::warn!(task_id = ?task.task.id, ?error, "failed to refresh BitTorrent global limits");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ = tick.tick() => {}
             }
         }
         if config.enable_seeding {
@@ -180,7 +231,7 @@ impl BtEngine {
             // The download is already complete at this point, so both a
             // reached share ratio and a user cancellation of the seeding
             // phase end the task as Completed rather than as cancelled.
-            self.seed_until_cancelled_or_ratio(ctx, task, config, control, handle)
+            self.seed_until_cancelled_or_ratio(ctx, task, config, control, handle, &mut events_rx)
                 .await?;
         }
         Ok(EngineExit::Completed { file_path: None })
@@ -199,19 +250,24 @@ impl BtEngine {
         config: &BtTaskConfig,
         control: TaskControl,
         handle: &RqbitDownload,
+        events_rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
     ) -> Result<()> {
+        let cancellation = control.cancellation_token();
+        let mut last_uploaded = u64::MAX;
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            if let Err(error) = sync_session_rate_limits(ctx, handle).await {
-                tracing::warn!(task_id = ?task.task.id, ?error, "failed to refresh BitTorrent global limits while seeding");
-            }
             let stats = handle.stats();
-            ctx.progress(
-                task.task.id,
-                stats.progress_bytes,
-                stats.uploaded_bytes,
-                Some(stats.total_bytes),
-            )
-            .await?;
+            if stats.uploaded_bytes != last_uploaded {
+                ctx.progress(
+                    task.task.id,
+                    stats.progress_bytes,
+                    stats.uploaded_bytes,
+                    Some(stats.total_bytes),
+                )
+                .await?;
+                last_uploaded = stats.uploaded_bytes;
+            }
             if let Some(limit) = config.share_ratio_limit
                 && stats.total_bytes > 0
                 && (stats.uploaded_bytes as f64 / stats.total_bytes as f64) >= limit
@@ -221,17 +277,26 @@ impl BtEngine {
             if control.is_cancelled() {
                 return Ok(());
             }
-            let cancellation = control.cancellation_token();
             tokio::select! {
-                _ = cancellation.cancelled() => {},
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                _ = cancellation.cancelled() => return Ok(()),
+                event = events_rx.recv() => {
+                    match event {
+                        Ok(CoreEvent::SettingsChanged(settings)) => {
+                            apply_session_rate_limits(handle, &settings);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = sync_session_rate_limits(ctx, handle).await;
+                        }
+                        _ => {}
+                    }
+                }
+                _ = tick.tick() => {}
             }
         }
     }
 }
 
-async fn sync_session_rate_limits(ctx: &EngineContext, handle: &RqbitDownload) -> Result<()> {
-    let settings = ctx.storage.get_settings().await?;
+fn apply_session_rate_limits(handle: &RqbitDownload, settings: &fluxion_core::SettingsSnapshot) {
     handle
         .session
         .ratelimits
@@ -240,6 +305,11 @@ async fn sync_session_rate_limits(ctx: &EngineContext, handle: &RqbitDownload) -
         .session
         .ratelimits
         .set_upload_bps(nonzero_u32(settings.upload_limit));
+}
+
+async fn sync_session_rate_limits(ctx: &EngineContext, handle: &RqbitDownload) -> Result<()> {
+    let settings = ctx.storage.get_settings().await?;
+    apply_session_rate_limits(handle, &settings);
     Ok(())
 }
 
@@ -613,7 +683,16 @@ fn torrent_options(
         },
         overwrite: true,
         peer_filter: Some(PeerPolicy::from_config(config)),
-        peer_limit: config.max_connections.map(|value| value as usize),
+        peer_limit: Some(
+            config
+                .max_connections
+                .unwrap_or(BtTaskConfig::DEFAULT_MAX_CONNECTIONS) as usize,
+        ),
+        peer_opts: Some(PeerConnectionOptions {
+            connect_timeout: Some(Duration::from_secs(10)),
+            read_write_timeout: Some(Duration::from_secs(15)),
+            keep_alive_interval: Some(Duration::from_secs(45)),
+        }),
         trackers: if config.trackers.is_empty() {
             None
         } else {
