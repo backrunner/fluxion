@@ -10,7 +10,7 @@ export default defineConfig({
   build: { mode: 'static' },
   theme: {
     defaultMode: 'system', readingStyle: 'plain',
-    palette: { accent: '#af4e2d', neutral: 'stone' },
+    palette: { accent: '#b53a12', neutral: 'zinc' },
     fonts: { sans: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif', mono: '"SFMono-Regular", Consolas, monospace' },
     radius: '12px',
     brand: { label: 'Fluxion', href: '/', logo: '/app-icon.png', mark: false },

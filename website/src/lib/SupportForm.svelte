@@ -201,7 +201,7 @@
     {#if errorCode}<p class="support-error" role="alert">{copy.errors[errorCode]}</p>{/if}
     <div class="support-submit">
       <p>{copy.consent} <a href={`${prefix}/privacy`}>{copy.privacyLink}</a></p>
-      <button class="support-send" type="submit" disabled={busy || !token || errorCode === 'uncertain'}>{busy ? copy.sending : copy.send}<span aria-hidden="true">↗</span></button>
+      <button class="support-send flux-button flux-primary" type="submit" disabled={busy || !token || errorCode === 'uncertain'}>{busy ? copy.sending : copy.send}</button>
     </div>
     <noscript><p>{copy.noScript}</p></noscript>
   </form>
@@ -211,8 +211,8 @@
 <style>
   .support-pending { display: grid; gap: 12px; }
   .support-pending h2, .support-pending p { margin: 0; }
-  .support-status { width: fit-content; color: var(--sd-accent); font-size: .75rem; text-transform: uppercase; letter-spacing: .1em; }
-  .support-panel { width: 100%; margin-block: 24px 40px; padding: 24px; border: 1px solid var(--sd-line); border-radius: 16px; background: var(--flux-surface); }
+  .support-status { width: fit-content; color: var(--sd-accent); font-size: .875rem; font-weight: 550; }
+  .support-panel { width: 100%; margin-block: 24px 40px; padding: 24px; border: 1px solid var(--sd-line); border-radius: 14px; background: var(--flux-surface); }
   fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
   .support-fields { display: grid; gap: 22px; }
   .support-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
@@ -232,23 +232,23 @@
   input:focus-visible, textarea:focus-visible { outline: 2px solid color-mix(in srgb, var(--sd-accent) 40%, transparent); outline-offset: 2px; border-color: var(--sd-accent); }
   textarea { line-height: 1.6; resize: vertical; }
   input::placeholder, textarea::placeholder { color: var(--sd-muted); opacity: 1; }
-  .support-hint { margin: -12px 0 0; color: var(--sd-muted); font-size: .78rem; line-height: 1.6; }
+  .support-hint { margin: -12px 0 0; color: var(--sd-muted); font-size: .8125rem; line-height: 1.6; }
   .support-device { border-top: 1px solid var(--sd-line); border-bottom: 1px solid var(--sd-line); padding: 8px 0; }
   summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 8px 0; list-style: none; cursor: pointer; color: var(--sd-muted); font-size: .875rem; font-weight: 600; }
   summary::-webkit-details-marker { display: none; }
   summary:focus-visible { outline: 2px solid var(--sd-accent); outline-offset: 5px; border-radius: 2px; }
   .support-device-title { display: flex; flex-wrap: wrap; gap: 8px; }
-  .support-device-title > span { color: var(--sd-muted); font-weight: 400; font-size: .78rem; }
+  .support-device-title > span { color: var(--sd-muted); font-weight: 400; font-size: .8125rem; }
   summary :global(svg) { flex: 0 0 auto; color: var(--sd-muted); transition: transform 120ms; }
   details[open] summary :global(svg) { transform: rotate(180deg); }
   .support-device-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 10px; margin-bottom: 12px; }
   .support-verification-row { display: flex; align-items: center; gap: 24px; margin-top: 20px; }
   .support-verification { flex: 1 0 300px; min-height: 65px; }
-  .support-verification-hint { flex: 1; color: var(--sd-muted); font-size: .78rem; line-height: 1.6; margin: 0; }
+  .support-verification-hint { flex: 1; color: var(--sd-muted); font-size: .8125rem; line-height: 1.6; margin: 0; }
   .support-submit { display: flex; align-items: center; gap: 24px; margin-top: 20px; }
-  .support-submit p { flex: 1; max-width: 440px; margin: 0; color: var(--sd-muted); font-size: .78rem; line-height: 1.6; }
+  .support-submit p { flex: 1; max-width: 440px; margin: 0; color: var(--sd-muted); font-size: .8125rem; line-height: 1.6; }
   .support-submit a { color: var(--sd-muted); text-underline-offset: 3px; }
-  .support-send { flex: 0 0 auto; margin-left: auto; min-height: 46px; border: 0; border-radius: 10px; padding: 0 20px; box-shadow: none; cursor: pointer; }
+  .support-send { flex: 0 0 auto; margin-left: auto; }
   .support-send:disabled { opacity: .5; cursor: not-allowed; }
   .support-error { margin: 14px 0 0; padding: 12px; border: 1px solid color-mix(in srgb, #c78a2b 50%, transparent); border-radius: 8px; background: color-mix(in srgb, #c78a2b 7%, transparent); color: var(--sd-ink); font-size: .875rem; line-height: 1.6; }
   .support-error p { margin: 0; }
@@ -272,9 +272,7 @@
     .support-send { width: 100%; margin: 0; justify-content: center; }
   }
 
-  .support-send { display: inline-flex; align-items: center; gap: 12px; background: #af4e2d; color: #fff; font: inherit; font-size: .9rem; font-weight: 600; }
-  .support-send:hover:enabled { background: #903e23; }
-  .support-send:focus-visible, .support-retry:focus-visible, .support-success a:focus-visible { outline: 3px solid var(--sd-accent); outline-offset: 4px; }
+  .support-retry:focus-visible, .support-success a:focus-visible { outline: 3px solid var(--sd-accent); outline-offset: 4px; }
   .support-topic span { line-height: 1.5; }
   .support-topic svg { color: var(--sd-accent); }
   .support-success { padding-block: 12px 8px; }
