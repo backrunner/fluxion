@@ -1,14 +1,17 @@
 use super::*;
+use crate::speed::SpeedChart;
 use crate::tooltip::HoverTooltip;
-use crate::ui_style::{control, scroll_mask, segment, segments};
+use crate::ui_style::{card, control, key_hint, progress_bar, scroll_mask};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 
 const LIST_CONTENT_INSET: f32 = 24.;
 const LIST_HEADER_HEIGHT: f32 = 60.;
-const LIST_SEARCH_HEIGHT: f32 = 32.;
-const LIST_SEARCH_BOTTOM_INSET: f32 = 12.;
-const LIST_FILTER_HEIGHT: f32 = 32.;
-const LIST_BATCH_HEIGHT: f32 = 60.;
+const LIST_SEARCH_HEIGHT: f32 = 34.;
+const LIST_BATCH_HEIGHT: f32 = 52.;
+/// Wide rows have room for the remaining time next to the speed.
+const LIST_ROW_ETA_WIDTH: f32 = 460.;
+/// Short windows keep navigation visible and drop the speed chart first.
+const SIDEBAR_CHART_HEIGHT: f32 = 600.;
 
 fn ellipsize_task_name(name: &str, width: Pixels, cx: &App) -> SharedString {
     let mut name_font = font(".SystemUIFont");
@@ -21,6 +24,18 @@ fn ellipsize_task_name(name: &str, width: Pixels, cx: &App) -> SharedString {
             "…",
             &mut Vec::new(),
         )
+}
+
+/// One name per list, shared by the sidebar entry and the list title.
+fn filter_label(filter: Filter) -> &'static str {
+    match filter {
+        Filter::All => "nav.downloads",
+        Filter::Active => "list.filter.active",
+        Filter::Completed => "list.filter.completed",
+        Filter::Failed => "list.filter.failed",
+        Filter::Paused => "state.Paused",
+        Filter::Trash => "nav.trash",
+    }
 }
 
 pub(super) fn batch_targets(
@@ -51,6 +66,16 @@ impl Workspace {
             .child(icon_view(icon))
             .hover_tooltip(id, self.tr(label))
     }
+    /// A task that ended before its name was known is not still resolving.
+    pub(super) fn task_name(&self, name: Option<&str>, state: &TaskState) -> String {
+        name.map(str::to_owned).unwrap_or_else(|| {
+            self.tr(if matches!(state, TaskState::Failed | TaskState::Stopped) {
+                "native.untitled"
+            } else {
+                "new.resolving"
+            })
+        })
+    }
     pub(super) fn action_button(&self, id: &'static str, icon: &str, label: &str) -> Button {
         control(id).h(px(32.)).child(
             h_flex()
@@ -69,56 +94,56 @@ impl Workspace {
         selected: bool,
         cx: &App,
     ) -> Stateful<Div> {
-        let color = if selected {
+        let (background, hover) = if selected {
+            (cx.theme().sidebar_accent, cx.theme().sidebar_accent)
+        } else {
+            (
+                transparent_black(),
+                cx.theme()
+                    .foreground
+                    .opacity(if cx.theme().is_dark() { 0.07 } else { 0.05 }),
+            )
+        };
+        let text = if selected {
             cx.theme().foreground
         } else {
             cx.theme().muted_foreground
         };
-        // Sidebar states need more contrast than inset surfaces on the white
-        // content pane. Keep selection visible when the pointer enters it.
-        let selected_background = rgb(if cx.theme().is_dark() {
-            0x303e50
-        } else {
-            0xcfdbe9
-        });
-        let hover_background = rgb(match (cx.theme().is_dark(), selected) {
-            (false, false) => 0xdce3ed,
-            (false, true) => 0xc1cfe1,
-            (true, false) => 0x252e3b,
-            (true, true) => 0x3d4e64,
-        });
         h_flex()
             .id(id)
-            .h(px(36.))
-            .px_3()
+            .h(px(32.))
+            .px(px(10.))
             .gap_2p5()
-            .rounded(px(7.))
+            .rounded(px(8.))
             .cursor_pointer()
-            .when(selected, |v| v.bg(selected_background))
-            .hover(move |v| v.bg(hover_background))
-            .child(icon_view(icon).size(px(18.)).text_color(if selected {
+            .bg(background)
+            .hover(move |v| v.bg(hover))
+            .child(icon_view(icon).size(px(17.)).text_color(if selected {
                 cx.theme().primary
             } else {
-                color
+                text
             }))
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(13.))
                     .when(selected, |label| label.font_medium())
-                    .text_color(color)
+                    .text_color(text)
                     .child(self.tr(label)),
             )
             .when(count > 0, |row| {
                 row.child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .tabular()
+                        .text_color(text)
                         .child(count.to_string()),
                 )
             })
     }
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let count = |filter: Filter| {
             self.store
                 .tasks
@@ -126,98 +151,93 @@ impl Workspace {
                 .filter(|t| filter.matches(t, &self.preferences.trash))
                 .count()
         };
-        let total = self.store.speeds.values().fold((0u64, 0u64), |a, b| {
-            (a.0.saturating_add(b.0), a.1.saturating_add(b.1))
-        });
+        let link = |id: &'static str, icon: &str, filter: Filter, cx: &mut Context<Self>| {
+            self.nav(
+                id,
+                icon,
+                filter_label(filter),
+                count(filter),
+                !self.settings_open && self.filter == filter,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.select_filter(filter, cx)))
+        };
+        let mut library = v_flex().px_3().gap(px(2.)).child(
+            div()
+                .px(px(10.))
+                .pb_2()
+                .text_xs()
+                .font_medium()
+                .text_color(cx.theme().muted_foreground)
+                .child(self.tr("native.library")),
+        );
+        for (id, icon, filter) in [
+            ("nav-downloads", "inbox", Filter::All),
+            ("nav-active", "arrow-down-to-line", Filter::Active),
+            ("nav-completed", "circle-check", Filter::Completed),
+            ("nav-paused", "pause", Filter::Paused),
+            ("nav-failed", "triangle-alert", Filter::Failed),
+        ] {
+            library = library.child(link(id, icon, filter, cx));
+        }
+        library = library
+            .child(div().h(px(1.)).mx(px(10.)).my(px(6.)).bg(cx.theme().border))
+            .child(link("nav-trash", "trash-2", Filter::Trash, cx));
         v_flex()
-            .w(px(208.))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
             .child(
                 div()
                     .w_full()
-                    .h(px(64.))
+                    .h(px(62.))
                     .flex_shrink_0()
                     .window_control_area(WindowControlArea::Drag)
                     .child(
-                        h_flex().h(px(50.)).pl(px(96.)).child(
-                            div()
-                                .text_size(px(14.))
-                                .font_semibold()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Fluxion"),
-                        ),
+                        h_flex()
+                            .h(px(50.))
+                            .pl(px(92.))
+                            .child(div().text_size(px(14.)).font_semibold().child("Fluxion")),
                     ),
             )
-            .child(
-                v_flex()
-                    .px_3()
-                    .gap_1()
-                    .child(
-                        div()
-                            .px_3()
-                            .pb_2()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.tr("native.library")),
-                    )
-                    .child(
-                        self.nav(
-                            "nav-downloads",
-                            "inbox",
-                            "nav.downloads",
-                            count(Filter::All),
-                            !self.settings_open && self.filter != Filter::Trash,
-                            cx,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.select_filter(Filter::All, cx)),
-                        ),
-                    )
-                    .child(
-                        self.nav(
-                            "nav-trash",
-                            "trash-2",
-                            "nav.trash",
-                            count(Filter::Trash),
-                            !self.settings_open && self.filter == Filter::Trash,
-                            cx,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.select_filter(Filter::Trash, cx)),
-                        ),
-                    ),
-            )
+            .child(library)
             .child(div().flex_1())
             .when(self.update.is_some(), |view| {
                 view.child(
-                    div().px_3().pb_2().child(
-                        Button::new("available-update")
-                            .ghost()
-                            .w_full()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .text_size(px(13.))
-                                    .child(
-                                        icon_view("arrow-down-to-line")
-                                            .text_color(cx.theme().primary),
-                                    )
-                                    .child(self.tr(if self.update_prepared.is_some() {
-                                        "native.restartUpdate"
-                                    } else {
-                                        "native.updateAvailable"
-                                    })),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                            ),
-                    ),
+                    h_flex()
+                        .id("available-update")
+                        .mx_3()
+                        .mb_2()
+                        .h(px(34.))
+                        .px(px(10.))
+                        .gap_2()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .bg(cx.theme().sidebar_accent)
+                        .hover(|v| v.opacity(0.85))
+                        .text_size(px(13.))
+                        .font_medium()
+                        .child(
+                            icon_view("arrow-down-to-line")
+                                .size(px(16.))
+                                .text_color(cx.theme().primary),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(self.tr(
+                            if self.update_prepared.is_some() {
+                                "native.restartUpdate"
+                            } else {
+                                "native.updateAvailable"
+                            },
+                        )))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                        ),
                 )
             })
-            .child(self.transfer_meter(total, cx))
+            .child(self.transfer_meter(
+                window.viewport_size().height >= px(SIDEBAR_CHART_HEIGHT),
+                cx,
+            ))
             .child(
                 div().px_3().pb_3().child(
                     self.nav(
@@ -233,68 +253,59 @@ impl Workspace {
             )
             .into_any_element()
     }
-    fn transfer_meter(&self, total: (u64, u64), cx: &App) -> Div {
-        let transferring = total.0 > 0 || total.1 > 0;
-        let reading = |label: String, value: u64, icon: &str, tint: Hsla| {
+    fn transfer_meter(&self, chart: bool, cx: &App) -> Div {
+        let (down, up) = self.store.total_speed();
+        // Follow task state, not speed, so a stalled second keeps the chart.
+        let transferring = self.store.tasks.iter().any(|task| active(&task.state));
+        let reading = |label: &str, value: u64, icon: &str, prominent: bool| {
             h_flex()
-                .gap_2()
-                .child(icon_view(icon).size(px(16.)).text_color(tint))
+                .gap_1p5()
+                .child(
+                    icon_view(icon)
+                        .size(px(14.))
+                        .text_color(if value > 0 && prominent {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        }),
+                )
+                .child(div().flex_1().child(hint(self.tr(label), cx)))
                 .child(
                     div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
+                        .tabular()
+                        .whitespace_nowrap()
+                        .text_size(px(if prominent { 15. } else { 12. }))
+                        .when(prominent, |value| value.font_semibold())
+                        .when(!prominent, |value| {
+                            value.text_color(cx.theme().muted_foreground)
+                        })
+                        .child(speed(value)),
                 )
-                .child(div().text_size(px(13.)).font_medium().child(speed(value)))
         };
-        v_flex()
+        card(cx)
+            .w_auto()
             .mx_3()
-            .mb_3()
+            .mb_2()
             .p_3()
-            .gap_2p5()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.6))
-            .bg(cx.theme().background.opacity(0.65))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.tr("native.transferSpeed")),
-                    )
-                    .child(div().size(px(6.)).rounded_full().bg(if transferring {
-                        state_color(&TaskState::Downloading, cx)
-                    } else {
-                        cx.theme().muted_foreground
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.tr(if transferring {
-                                "native.live"
-                            } else {
-                                "native.idle"
-                            })),
+            .gap_2()
+            .bg(cx.theme().background.opacity(0.8))
+            .child(reading("nav.down", down, "arrow-down", true))
+            .when(chart && transferring, |view| {
+                view.child(
+                    div().w_full().h(px(40.)).child(
+                        SpeedChart {
+                            samples: self.store.total_history.samples(),
+                            color: cx.theme().primary,
+                            surface: cx.theme().background,
+                            guide: cx.theme().border,
+                            marked: None,
+                            live: true,
+                        }
+                        .render(),
                     ),
-            )
-            .child(reading(
-                self.tr("nav.down"),
-                total.0,
-                "arrow-down",
-                state_color(&TaskState::Downloading, cx),
-            ))
-            .child(reading(
-                self.tr("nav.up"),
-                total.1,
-                "arrow-up",
-                state_color(&TaskState::Completed, cx),
-            ))
+                )
+            })
+            .child(reading("nav.up", up, "arrow-up", false))
     }
     pub(super) fn row(
         &self,
@@ -309,49 +320,55 @@ impl Workspace {
         let color = state_color(&task.state, cx);
         let rate = self.store.speeds.get(&id).copied().unwrap_or_default();
         let progress = percent(task.downloaded_bytes, task.total_bytes);
-        let name = task
-            .file_name
-            .clone()
-            .unwrap_or_else(|| self.tr("new.resolving"));
+        let completed = task.state == TaskState::Completed;
+        let failed = task.state == TaskState::Failed;
+        let name = self.task_name(task.file_name.as_deref(), &task.state);
         let file_glyph = file_icon(&name);
         // Reserve both row insets, the action, icon and gaps before shaping.
         // GPUI's flex text can otherwise be clipped before ellipsis is measured.
         let name_width = (pane_width
-            - px(48. + 32. + 12. + 20. + 8.)
+            - px(50. + 32. + 12. + 20. + 8.)
             - if self.selection_mode { px(36.) } else { px(0.) })
         .max(px(0.));
         let visible_name = ellipsize_task_name(&name, name_width, cx);
-        let primary = if active(&task.state) {
-            TaskAction::Pause
-        } else if task.state == TaskState::Completed {
-            TaskAction::Open
+        let (primary, icon, action_label) = if active(&task.state) {
+            (TaskAction::Pause, "pause", "list.action.pause")
+        } else if completed {
+            (TaskAction::Open, "folder-open", "detail.openFile")
+        } else if failed {
+            (TaskAction::Start, "rotate-ccw", "list.action.retry")
         } else {
-            TaskAction::Start
+            (TaskAction::Start, "play", "list.action.start")
         };
-        let icon = if active(&task.state) {
-            "pause"
-        } else if task.state == TaskState::Completed {
-            "folder-open"
+        // A finished transfer needs no bar; its state already says so.
+        let show_progress = !completed && (active(&task.state) || task.downloaded_bytes > 0);
+        let summary = match (&task.error, completed) {
+            (Some(error), _) if failed => error.clone(),
+            (_, true) => bytes(task.total_bytes.or(Some(task.downloaded_bytes))),
+            _ => bytes_pair(task.downloaded_bytes, task.total_bytes),
+        };
+        let reading = if !active(&task.state) {
+            format!("{:.0}%", progress * 100.)
+        } else if task.state == TaskState::Seeding {
+            speed(rate.1)
+        } else if rate.0 > 0 && task.total_bytes.is_some() && pane_width > px(LIST_ROW_ETA_WIDTH) {
+            format!(
+                "{} · {}",
+                speed(rate.0),
+                eta(task.downloaded_bytes, task.total_bytes, rate.0)
+            )
         } else {
-            "play"
+            speed(rate.0)
         };
-        let hint = if active(&task.state) {
-            "list.action.pause"
-        } else if task.state == TaskState::Completed {
-            "detail.openFile"
-        } else {
-            "list.action.start"
-        };
-        let show_progress = active(&task.state) || task.downloaded_bytes > 0;
         let information = v_flex()
             .flex_1()
             .min_w_0()
-            .gap(px(4.))
+            .gap(px(5.))
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
-                    .h(px(24.))
+                    .h(px(22.))
                     .gap_2()
                     .child(
                         icon_view(file_glyph)
@@ -382,10 +399,15 @@ impl Workspace {
                     .h(px(16.))
                     .gap_2()
                     .text_xs()
+                    .tabular()
                     .child(
-                        div()
+                        h_flex()
                             .flex_shrink_0()
-                            .text_color(color)
+                            .gap_1()
+                            .text_color(state_text(&task.state, cx))
+                            .when_some(state_icon(&task.state), |label, icon| {
+                                label.child(icon_view(icon).size(px(13.)))
+                            })
                             .child(self.tr(&format!("state.{:?}", task.state))),
                     )
                     .child(
@@ -394,38 +416,19 @@ impl Workspace {
                             .min_w_0()
                             .truncate()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} / {}",
-                                bytes(Some(task.downloaded_bytes)),
-                                bytes(task.total_bytes)
-                            )),
+                            .child(summary),
                     )
                     .when(show_progress, |row| {
                         row.child(
                             div()
                                 .flex_shrink_0()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(if active(&task.state) {
-                                    if task.state == TaskState::Downloading
-                                        && rate.0 > 0
-                                        && task.total_bytes.is_some()
-                                    {
-                                        format!(
-                                            "{} · {}",
-                                            speed(rate.0),
-                                            eta(task.downloaded_bytes, task.total_bytes, rate.0)
-                                        )
-                                    } else {
-                                        speed(rate.0)
-                                    }
-                                } else {
-                                    format!("{:.0}%", progress * 100.)
-                                }),
+                                .child(reading),
                         )
                     }),
             )
             .when(show_progress, |column| {
-                column.child(progress_bar(progress, color, cx))
+                column.child(progress_bar(progress, color, 4., cx))
             });
         div()
             .h(px(84.))
@@ -439,19 +442,15 @@ impl Workspace {
                     .px_3()
                     .py(px(10.))
                     .gap_3()
-                    .rounded_lg()
-                    .bg(if highlighted {
-                        selected_color(cx)
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if highlighted {
+                        cx.theme().primary.opacity(0.18)
                     } else {
                         transparent_black()
                     })
-                    .hover(|v| {
-                        v.bg(if highlighted {
-                            selected_color(cx)
-                        } else {
-                            inset_color(cx)
-                        })
-                    })
+                    .when(highlighted, |v| v.bg(cx.theme().list_active))
+                    .when(!highlighted, |v| v.hover(|v| v.bg(cx.theme().list_hover)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if this.selection_mode || event.modifiers().platform {
@@ -503,9 +502,13 @@ impl Workspace {
                                     .size(px(32.))
                                     .rounded_full()
                                     .p_0()
-                                    .when(selected, |button| button.bg(cx.theme().background))
-                                    .child(icon_view(icon))
-                                    .hover_tooltip("task-action-tooltip", self.tr(hint))
+                                    .when(selected, |button| {
+                                        button
+                                            .bg(cx.theme().background)
+                                            .border_color(cx.theme().border)
+                                    })
+                                    .child(icon_view(icon).size(px(18.)))
+                                    .hover_tooltip("task-action-tooltip", self.tr(action_label))
                                     .disabled(
                                         self.busy
                                             || self.filter == Filter::Trash
@@ -532,11 +535,7 @@ impl Workspace {
         let trash = self.filter == Filter::Trash;
         // Center the empty message in the whole pane rather than just the space
         // below its controls. Reserve enough room for wrapped copy in short windows.
-        let controls_height = px(LIST_HEADER_HEIGHT
-            + LIST_SEARCH_HEIGHT
-            + LIST_SEARCH_BOTTOM_INSET
-            + if trash { 0. } else { LIST_FILTER_HEIGHT }
-            + LIST_BATCH_HEIGHT);
+        let controls_height = px(LIST_HEADER_HEIGHT + LIST_SEARCH_HEIGHT + LIST_BATCH_HEIGHT);
         let empty_bottom_inset = controls_height.min(
             (window.viewport_size().height - px(24.) - controls_height - px(160.)).max(px(0.)),
         );
@@ -558,23 +557,21 @@ impl Workspace {
         ];
         let selected_sort = self.sort;
         let sort_view = cx.entity().downgrade();
-        let mut pane = v_flex()
-            .h_full()
-            .min_w_0()
-            .rounded_xl()
-            .overflow_hidden()
-            .bg(cx.theme().background);
-        let available = window.viewport_size().width - px(208. + 12.);
-        let pane_width = if window.viewport_size().width >= px(1020.) {
-            available - (available - px(384.)) * detail_progress
+        let searching = self.search.focus_handle(cx).is_focused(window);
+        let available = content_width(window);
+        let wide = wide_layout(window);
+        let pane_width = if wide {
+            available - (available - list_width(window)) * detail_progress
         } else {
             available
         };
-        if window.viewport_size().width >= px(1020.) {
-            pane = pane.w(pane_width).flex_shrink_0();
-        } else {
-            pane = pane.flex_1();
-        }
+        let mut pane = pane(cx).map(|pane| {
+            if wide {
+                pane.w(pane_width).flex_shrink_0()
+            } else {
+                pane.flex_1()
+            }
+        });
         pane = pane
             .child(
                 h_flex()
@@ -584,13 +581,18 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(17.))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(19.))
                             .font_semibold()
-                            .child(self.tr(if trash { "nav.trash" } else { "nav.downloads" })),
+                            .child(self.tr(filter_label(self.filter))),
                     )
                     .child(
                         self.action_button("new-download", "plus", "native.newTask")
                             .primary()
+                            .when(pane_width > px(560.), |button| {
+                                button.child(key_hint("⌘N", cx.theme().primary_foreground))
+                            })
                             .hover_tooltip(
                                 "new-download-tooltip",
                                 format!("{} · ⌘N", self.tr("list.newDownload")),
@@ -612,105 +614,83 @@ impl Workspace {
                     }),
             )
             .child(
-                h_flex()
-                    .px(px(LIST_CONTENT_INSET))
-                    .pb(px(LIST_SEARCH_BOTTOM_INSET))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .h(px(LIST_SEARCH_HEIGHT))
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .bg(inset_color(cx))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.search)
-                                        .prefix(icon_view("search").size(px(16.)))
-                                        .h(px(30.))
-                                        .text_size(px(13.))
-                                        .appearance(false)
-                                        .rounded(px(6.))
-                                        .bg(inset_color(cx))
-                                        .cleanable(true),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(1.))
-                                    .h(px(16.))
-                                    .flex_shrink_0()
-                                    .bg(cx.theme().border),
-                            )
-                            .child(
-                                control("sort")
-                                    .ghost()
-                                    .h(px(28.))
-                                    .px_2()
-                                    .mx(px(2.))
-                                    .flex_shrink_0()
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .text_size(px(13.))
-                                            .child(sort_options[selected_sort as usize].1.clone())
-                                            .child(icon_view("chevrons-up-down").size(px(14.))),
+                h_flex().px(px(LIST_CONTENT_INSET)).child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(LIST_SEARCH_HEIGHT))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if searching {
+                            cx.theme().ring
+                        } else {
+                            cx.theme().border.opacity(0.8)
+                        })
+                        .bg(cx.theme().muted)
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.search)
+                                    .prefix(
+                                        icon_view("search")
+                                            .size(px(15.))
+                                            .text_color(cx.theme().muted_foreground),
                                     )
-                                    .dropdown_menu_with_anchor(
-                                        Corner::TopRight,
-                                        move |mut menu, _, _| {
-                                            for (value, label) in &sort_options {
-                                                let value = *value;
-                                                let view = sort_view.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(label.clone())
-                                                        .checked(value == selected_sort)
-                                                        .on_click(move |_, _, cx| {
-                                                            let _ = view.update(cx, |this, cx| {
-                                                                this.sort = value;
-                                                                this.list_scroll.scroll_to_item(
-                                                                    0,
-                                                                    ScrollStrategy::Top,
-                                                                );
-                                                                cx.notify();
-                                                            });
-                                                        }),
-                                                );
-                                            }
-                                            menu
-                                        },
-                                    )
-                                    .hover_tooltip("sort-tooltip", self.tr("list.sortTasks")),
+                                    .h(px(30.))
+                                    .text_size(px(13.))
+                                    .appearance(false)
+                                    .cleanable(true),
                             ),
-                    ),
+                        )
+                        .child(
+                            div()
+                                .w(px(1.))
+                                .h(px(16.))
+                                .flex_shrink_0()
+                                .bg(cx.theme().border),
+                        )
+                        .child(
+                            control("sort")
+                                .ghost()
+                                .h(px(28.))
+                                .px_2()
+                                .mx(px(2.))
+                                .flex_shrink_0()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .text_size(px(12.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(sort_options[selected_sort as usize].1.clone())
+                                        .child(icon_view("chevrons-up-down").size(px(13.))),
+                                )
+                                .dropdown_menu_with_anchor(
+                                    Corner::TopRight,
+                                    move |mut menu, _, _| {
+                                        for (value, label) in &sort_options {
+                                            let value = *value;
+                                            let view = sort_view.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(label.clone())
+                                                    .checked(value == selected_sort)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = view.update(cx, |this, cx| {
+                                                            this.sort = value;
+                                                            this.list_scroll.scroll_to_item(
+                                                                0,
+                                                                ScrollStrategy::Top,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    },
+                                )
+                                .hover_tooltip("sort-tooltip", self.tr("list.sortTasks")),
+                        ),
+                ),
             );
-        if !trash {
-            let mut tabs = segments(cx)
-                .h(px(LIST_FILTER_HEIGHT))
-                .mx(px(LIST_CONTENT_INSET));
-            for (index, filter, key) in [
-                (0, Filter::All, "list.filter.all"),
-                (1, Filter::Active, "list.filter.active"),
-                (2, Filter::Completed, "list.filter.completed"),
-                (3, Filter::Failed, "list.filter.failed"),
-                (4, Filter::Paused, "state.Paused"),
-            ] {
-                tabs = tabs.child(
-                    segment(
-                        ("filter", index as usize),
-                        self.tr(key),
-                        self.filter == filter,
-                        cx,
-                    )
-                    .compact()
-                    .h(px(28.))
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_filter(filter, cx))),
-                );
-            }
-            pane = pane.child(tabs);
-        }
         pane = pane
             .child(
                 h_flex()
@@ -727,25 +707,27 @@ impl Workspace {
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .tabular()
+                                    .text_color(if self.selection_mode {
+                                        cx.theme().link
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
                                     .child(if self.selection_mode {
                                         self.tr("list.selected")
                                             .replace("{count}", &ids.len().to_string())
                                     } else {
-                                        self.tr("native.taskCount")
-                                            .replace("{count}", &count.to_string())
+                                        self.tr(if count == 1 {
+                                            "native.taskCount.one"
+                                        } else {
+                                            "native.taskCount"
+                                        })
+                                        .replace("{count}", &count.to_string())
                                     }),
                             )
                             .child(
                                 control("selection-mode")
-                                    .custom(
-                                        ButtonCustomVariant::new(cx)
-                                            .color(cx.theme().secondary.opacity(0.5))
-                                            .border(cx.theme().border.opacity(0.65))
-                                            .foreground(cx.theme().foreground)
-                                            .hover(cx.theme().secondary_hover.opacity(0.65))
-                                            .active(cx.theme().secondary_hover),
-                                    )
+                                    .when(!self.selection_mode, |button| button.ghost())
                                     .h(px(28.))
                                     .px(px(10.))
                                     .flex_shrink_0()
@@ -770,10 +752,8 @@ impl Workspace {
                     )
                     .child(
                         h_flex()
-                            .h(px(36.))
-                            .px(px(2.))
-                            .rounded(px(7.))
-                            .bg(inset_color(cx))
+                            .flex_shrink_0()
+                            .gap(px(2.))
                             .when(!trash, |actions| {
                                 actions
                                     .child(
@@ -833,38 +813,46 @@ impl Workspace {
                                             }),
                                         ),
                                     )
-                                    .child(
-                                        div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(cx.theme().border),
-                                    )
                             })
-                            .child(
-                                self.icon_button(
-                                    "delete-batch",
-                                    "trash-2",
-                                    if trash {
-                                        "list.clearTrash"
-                                    } else {
-                                        "confirm.moveTrash"
-                                    },
+                            .when(!trash && self.selection_mode, |actions| {
+                                actions.child(
+                                    div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(cx.theme().border),
                                 )
-                                .size(px(32.))
-                                .text_color(cx.theme().muted_foreground)
-                                .disabled(self.busy || ids.is_empty())
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.act(
-                                            delete.to_vec(),
-                                            if trash {
-                                                TaskAction::Delete(false)
-                                            } else {
-                                                TaskAction::Trash
-                                            },
-                                            window,
-                                            cx,
-                                        )
-                                    },
-                                )),
-                            ),
+                            })
+                            // Removal always needs a deliberate selection. Only
+                            // Trash offers clearing everything that is listed.
+                            .when(trash || self.selection_mode, |actions| {
+                                actions.child(
+                                    self.icon_button(
+                                        "delete-batch",
+                                        "trash-2",
+                                        if trash {
+                                            "list.clearTrash"
+                                        } else {
+                                            "confirm.moveTrash"
+                                        },
+                                    )
+                                    .size(px(32.))
+                                    .when(!ids.is_empty(), |button| {
+                                        button.text_color(cx.theme().danger)
+                                    })
+                                    .disabled(self.busy || ids.is_empty())
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.act(
+                                                delete.to_vec(),
+                                                if trash {
+                                                    TaskAction::Delete(false)
+                                                } else {
+                                                    TaskAction::Trash
+                                                },
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                                )
+                            }),
                     ),
             )
             .child(if self.loading {
@@ -877,24 +865,58 @@ impl Workspace {
                 .pb(empty_bottom_inset)
                 .into_any_element()
             } else if tasks.is_empty() {
+                let library_empty = !self
+                    .store
+                    .tasks
+                    .iter()
+                    .any(|t| Filter::All.matches(t, &self.preferences.trash));
+                let narrowed = !trash && !library_empty;
                 empty(
-                    if trash { "trash-2" } else { "download" },
+                    if trash {
+                        "trash-2"
+                    } else if narrowed {
+                        "search"
+                    } else {
+                        "download"
+                    },
                     self.tr(if trash {
                         "list.empty.trash.title"
-                    } else if self.store.tasks.is_empty() {
-                        "list.empty.downloads.title"
-                    } else {
+                    } else if narrowed {
                         "list.empty.matches.title"
+                    } else {
+                        "list.empty.downloads.title"
                     }),
                     self.tr(if trash {
                         "list.empty.trash.copy"
-                    } else if !self.store.tasks.is_empty() {
+                    } else if narrowed {
                         "list.empty.matches.copy"
                     } else {
                         "list.empty.downloads.copy"
                     }),
                     cx,
                 )
+                .when(!trash && library_empty, |view| {
+                    view.child(
+                        self.action_button("empty-new-download", "plus", "list.newDownload")
+                            .mt_3()
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_form(FormKind::Create, window, cx)
+                            })),
+                    )
+                })
+                .when(narrowed, |view| {
+                    view.child(
+                        control("show-all-downloads")
+                            .mt_3()
+                            .label(self.tr("native.showAll"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.search
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                this.select_filter(Filter::All, cx);
+                            })),
+                    )
+                })
                 .pb(empty_bottom_inset)
                 .into_any_element()
             } else {

@@ -1,9 +1,11 @@
+use crate::speed::SpeedHistory;
 use fluxion_core::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
     rc::Rc,
+    time::Instant,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -182,6 +184,14 @@ pub fn bytes(value: Option<u64>) -> String {
         format!("{amount:.1} {}", ["B", "KB", "MB", "GB", "TB"][unit])
     }
 }
+/// Transferred and total size, naming a shared unit once.
+pub fn bytes_pair(done: u64, total: Option<u64>) -> String {
+    let (done, total) = (bytes(Some(done)), bytes(total));
+    match (done.rsplit_once(' '), total.rsplit_once(' ')) {
+        (Some((amount, unit)), Some((_, other))) if unit == other => format!("{amount} / {total}"),
+        _ => format!("{done} / {total}"),
+    }
+}
 pub fn speed(value: u64) -> String {
     format!("{}/s", bytes(Some(value)))
 }
@@ -209,8 +219,33 @@ pub fn eta(done: u64, total: Option<u64>, speed: u64) -> String {
 pub struct TaskStore {
     pub tasks: Vec<Rc<TaskSummary>>,
     pub speeds: HashMap<TaskId, (u64, u64)>,
+    /// Recent download speed per transferring task, and for all of them.
+    pub history: HashMap<TaskId, SpeedHistory>,
+    pub total_history: SpeedHistory,
 }
 impl TaskStore {
+    pub fn total_speed(&self) -> (u64, u64) {
+        self.speeds.values().fold((0, 0), |total, speed| {
+            (
+                total.0.saturating_add(speed.0),
+                total.1.saturating_add(speed.1),
+            )
+        })
+    }
+    pub fn retain_active_speeds(&mut self) {
+        let ids: Vec<_> = self
+            .speeds
+            .keys()
+            .filter(|id| !self.tasks.iter().any(|t| t.id == **id && active(&t.state)))
+            .copied()
+            .collect();
+        ids.iter().for_each(|id| self.clear_speed(id));
+    }
+    /// Live readings describe a running transfer and end with it.
+    pub fn clear_speed(&mut self, id: &TaskId) {
+        self.speeds.remove(id);
+        self.history.remove(id);
+    }
     pub fn apply(&mut self, event: &CoreEvent) {
         match event {
             CoreEvent::TaskCreated(task) => {
@@ -230,6 +265,12 @@ impl TaskStore {
                         s.task_id,
                         (s.download_bytes_per_second, s.upload_bytes_per_second),
                     );
+                    let now = Instant::now();
+                    self.history
+                        .entry(s.task_id)
+                        .or_default()
+                        .record(s.download_bytes_per_second, now);
+                    self.total_history.record(self.total_speed().0, now);
                 }
             }
             CoreEvent::TaskStateChanged { task_id, state } => {
@@ -241,7 +282,7 @@ impl TaskStore {
                     }
                 }
                 if !active(state) {
-                    self.speeds.remove(task_id);
+                    self.clear_speed(task_id);
                 }
             }
             CoreEvent::TaskProgress(p) => {
@@ -258,7 +299,7 @@ impl TaskStore {
                     t.state = TaskState::Failed;
                     t.error = Some(e.message.clone());
                 }
-                self.speeds.remove(&e.task_id);
+                self.clear_speed(&e.task_id);
             }
             CoreEvent::TaskCompleted { task_id, .. } => {
                 if let Some(t) = self.tasks.iter_mut().find(|t| t.id == *task_id) {
@@ -266,7 +307,7 @@ impl TaskStore {
                     t.state = TaskState::Completed;
                     t.downloaded_bytes = t.total_bytes.unwrap_or(t.downloaded_bytes);
                 }
-                self.speeds.remove(task_id);
+                self.clear_speed(task_id);
             }
             CoreEvent::SettingsChanged(_) => (),
         }

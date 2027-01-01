@@ -1,6 +1,7 @@
 use crate::tooltip::HoverTooltipExt;
 use crate::ui_style::{
-    CollapseState, collapse_card, control, preference_row, scroll_mask, separator, settings_group,
+    CollapseState, collapse_card, control, error_banner, key_hint, preference_row, scroll_mask,
+    separator, settings_group,
 };
 use crate::{backend::Command, i18n::t, model::bytes};
 use fluxion_core::*;
@@ -21,14 +22,14 @@ const INPUT_FIELDS: &[(&str, &str, &str, bool, bool)] = &[
     ("connections", "new.maxConnections", "16", false, false),
     ("down", "common.unlimited", "", false, false),
     ("up", "common.unlimited", "", false, false),
-    ("headers", "fields.customHeaders", "", true, true),
-    ("cookie", "fields.cookie", "", false, true),
-    ("referer", "fields.referer", "", false, false),
-    ("agent", "fields.userAgent", "", false, false),
-    ("username", "credentials.username", "", false, false),
-    ("password", "credentials.password", "", false, true),
-    ("privatekey", "fields.privateKeyPath", "", false, false),
-    ("passphrase", "credentials.keyPassphrase", "", false, true),
+    ("headers", "fields.headerPlaceholder", "", true, true),
+    ("cookie", "common.optional", "", false, true),
+    ("referer", "common.optional", "", false, false),
+    ("agent", "common.optional", "", false, false),
+    ("username", "common.optional", "", false, false),
+    ("password", "common.optional", "", false, true),
+    ("privatekey", "common.optional", "", false, false),
+    ("passphrase", "common.optional", "", false, true),
     ("trackers", "common.onePerLine", "", true, true),
     ("ratio", "fields.noLimit", "", false, false),
     ("allow", "common.onePerLine", "", true, false),
@@ -240,12 +241,52 @@ impl Form {
         };
         self.inputs[field].update(cx, |input, cx| input.focus(window, cx));
     }
-    fn field(&self, key: &'static str, label: &str) -> AnyElement {
+    /// The engine this source will use, shown while the link is edited.
+    fn protocol(source: &str) -> Option<&'static str> {
+        let source = source.trim();
+        if source.starts_with("magnet:")
+            || (source.ends_with(".torrent") && std::path::Path::new(source).is_absolute())
+        {
+            return Some("BitTorrent");
+        }
+        [
+            ("https://", "HTTPS"),
+            ("http://", "HTTP"),
+            ("sftp://", "SFTP"),
+            ("ftp://", "FTP"),
+        ]
+        .into_iter()
+        .find_map(|(scheme, name)| source.starts_with(scheme).then_some(name))
+    }
+    /// Settings edited here but not yet sent to Core.
+    pub(crate) fn has_changes(&self, saved: &SettingsSnapshot, cx: &App) -> bool {
+        match self.command(cx) {
+            Ok(Command::Settings(edited)) => {
+                serde_json::to_value(edited).ok() != serde_json::to_value(saved).ok()
+            }
+            // Invalid input still needs Save, which explains what to correct.
+            _ => true,
+        }
+    }
+    fn field(&self, key: &'static str, label: &str, cx: &App) -> AnyElement {
+        let protocol = (key == "source")
+            .then(|| Self::protocol(&self.value(key, cx)))
+            .flatten();
         v_flex()
             .gap_1p5()
             .w_full()
             .min_w_0()
-            .child(div().text_size(px(13.)).child(t(&self.locale, label)))
+            .child(
+                h_flex()
+                    .h(px(18.))
+                    .gap_2()
+                    .text_size(px(13.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(&self.locale, label))
+                    .when_some(protocol, |row, name| {
+                        row.child(key_hint(name, cx.theme().link))
+                    }),
+            )
             .child(
                 Input::new(&self.inputs[key])
                     .w_full()
@@ -644,11 +685,7 @@ impl Render for Form {
         let bt = source.starts_with("magnet:")
             || (source.ends_with(".torrent") && std::path::Path::new(&source).is_absolute());
         let ftp = source.starts_with("ftp:") || source.starts_with("sftp:");
-        let mut body = v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .gap_4()
-            .when(settings, |body| body.gap_6());
+        let mut body = v_flex().w_full().flex_shrink_0().gap_4();
         if self.browser_source.is_some() {
             body = body.child(
                 div()
@@ -663,9 +700,10 @@ impl Render for Form {
                     h_flex()
                         .gap_2()
                         .items_end()
-                        .child(self.field("source", "new.link"))
+                        .child(self.field("source", "new.link", cx))
                         .child(
                             control("torrent")
+                                .h(px(32.))
                                 .icon(IconName::FolderOpen)
                                 .label(".torrent")
                                 .hover_tooltip(
@@ -682,9 +720,10 @@ impl Render for Form {
                     h_flex()
                         .gap_2()
                         .items_end()
-                        .child(self.field("directory", "new.saveTo"))
+                        .child(self.field("directory", "new.saveTo", cx))
                         .child(
                             control("folder")
+                                .h(px(32.))
                                 .label(t(&self.locale, "new.browse"))
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -692,7 +731,7 @@ impl Render for Form {
                                 })),
                         ),
                 )
-                .child(self.field("filename", "new.fileName"));
+                .child(self.field("filename", "new.fileName", cx));
             if source.starts_with("magnet:") {
                 body = body.child(
                     control("preview")
@@ -769,25 +808,29 @@ impl Render for Form {
             }
         }
         // Assemble the disclosure content separately from the main form and footer.
-        let mut options = v_flex().w_full().flex_shrink_0().gap_4();
+        let mut options = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap_4()
+            .when(settings, |view| view.gap_7());
         if creating {
-            options = options.child(self.field("connections", "new.maxConnections"));
+            options = options.child(self.field("connections", "new.maxConnections", cx));
             if !bt && !ftp {
                 options = options
-                    .child(self.field("headers", "fields.customHeaders"))
-                    .child(self.field("cookie", "fields.cookie"))
+                    .child(self.field("headers", "fields.customHeaders", cx))
+                    .child(self.field("cookie", "fields.cookie", cx))
                     .child(
                         h_flex()
                             .gap_3()
-                            .child(self.field("referer", "fields.referer"))
-                            .child(self.field("agent", "fields.userAgent")),
+                            .child(self.field("referer", "fields.referer", cx))
+                            .child(self.field("agent", "fields.userAgent", cx)),
                     );
             } else if ftp {
                 options = options.child(
                     h_flex()
                         .gap_3()
-                        .child(self.field("username", "credentials.username"))
-                        .child(self.field("password", "credentials.password")),
+                        .child(self.field("username", "credentials.username", cx))
+                        .child(self.field("password", "credentials.password", cx)),
                 );
                 if source.starts_with("sftp:") {
                     options = options
@@ -795,9 +838,10 @@ impl Render for Form {
                             h_flex()
                                 .gap_2()
                                 .items_end()
-                                .child(self.field("privatekey", "fields.privateKeyPath"))
+                                .child(self.field("privatekey", "fields.privateKeyPath", cx))
                                 .child(
                                     control("choose-private-key")
+                                        .h(px(32.))
                                         .label(t(&self.locale, "new.browse"))
                                         .disabled(self.busy)
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -805,12 +849,12 @@ impl Render for Form {
                                         })),
                                 ),
                         )
-                        .child(self.field("passphrase", "credentials.keyPassphrase"));
+                        .child(self.field("passphrase", "credentials.keyPassphrase", cx));
                 }
             } else {
                 options = options
-                    .child(self.field("trackers", "fields.extraTrackers"))
-                    .child(self.field("ratio", "fields.shareRatio"))
+                    .child(self.field("trackers", "fields.extraTrackers", cx))
+                    .child(self.field("ratio", "fields.shareRatio", cx))
                     .child(
                         Switch::new("seeding")
                             .small()
@@ -830,12 +874,13 @@ impl Render for Form {
                 .w_full()
                 .items_start()
                 .gap_3()
-                .child(self.field("down", "native.downloadLimitUnit"))
-                .child(self.field("up", "native.uploadLimitUnit")),
+                .child(self.field("down", "native.downloadLimitUnit", cx))
+                .child(self.field("up", "native.uploadLimitUnit", cx)),
         );
         if creating || settings {
             transfer = transfer.child(separator(cx)).child(preference_row(
                 t(&self.locale, "settings.proxy.useSystem"),
+                Some(t(&self.locale, "settings.proxy.copy")),
                 Switch::new("proxy")
                     .small()
                     .checked(self.proxy)
@@ -845,11 +890,13 @@ impl Render for Form {
                         cx.notify();
                     }))
                     .hover_tooltip("proxy-tooltip", t(&self.locale, "settings.proxy.useSystem")),
+                cx,
             ));
         }
         options = if settings {
             options.child(settings_group(
                 t(&self.locale, "settings.transfer.title"),
+                Some(t(&self.locale, "settings.transfer.copy")),
                 transfer,
                 cx,
             ))
@@ -859,26 +906,27 @@ impl Render for Form {
         if settings {
             options = options.child(settings_group(
                 t(&self.locale, "settings.bt.title"),
+                Some(t(&self.locale, "settings.bt.copy")),
                 v_flex()
                     .w_full()
                     .gap_4()
-                    .child(self.field("trackers", "settings.bt.trackers"))
+                    .child(self.field("trackers", "settings.bt.trackers", cx))
                     .child(separator(cx))
                     .child(
                         h_flex()
                             .w_full()
                             .items_start()
                             .gap_3()
-                            .child(self.field("allow", "settings.bt.allow"))
-                            .child(self.field("deny", "settings.bt.deny")),
+                            .child(self.field("allow", "settings.bt.allow", cx))
+                            .child(self.field("deny", "settings.bt.deny", cx)),
                     )
                     .child(
                         h_flex()
                             .w_full()
                             .items_start()
                             .gap_3()
-                            .child(self.field("clients", "settings.bt.blockedClients"))
-                            .child(self.field("peerids", "settings.bt.blockedPeerIds")),
+                            .child(self.field("clients", "settings.bt.blockedClients", cx))
+                            .child(self.field("peerids", "settings.bt.blockedPeerIds", cx)),
                     )
                     .child(
                         div()
@@ -892,34 +940,25 @@ impl Render for Form {
         }
 
         if creating {
-            let header = control("advanced")
-                .ghost()
-                .w_full()
-                .h(px(40.))
-                .rounded(px(0.))
-                .justify_between()
-                .child(
-                    div()
-                        .flex_1()
-                        .text_left()
-                        .font_medium()
-                        .child(t(&self.locale, "new.advanced")),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.advanced.toggle();
-                    if !this.advanced.open
-                        && this.inputs.iter().any(|(key, input)| {
-                            !matches!(*key, "source" | "directory" | "filename")
-                                && input.focus_handle(cx).contains_focused(window, cx)
-                        })
-                    {
-                        this.focus(window, cx);
-                    }
-                    cx.notify();
-                }));
+            let header =
+                control("advanced")
+                    .ghost()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.advanced.toggle();
+                        if !this.advanced.open
+                            && this.inputs.iter().any(|(key, input)| {
+                                !matches!(*key, "source" | "directory" | "filename")
+                                    && input.focus_handle(cx).contains_focused(window, cx)
+                            })
+                        {
+                            this.focus(window, cx);
+                        }
+                        cx.notify();
+                    }));
             body = body.child(collapse_card(
                 &mut self.advanced,
                 header,
+                t(&self.locale, "new.advanced"),
                 None,
                 options,
                 window,
@@ -929,11 +968,8 @@ impl Render for Form {
             body = body.child(options);
         }
 
-        let height = if settings {
-            window.viewport_size().height - px(250.)
-        } else {
-            window.viewport_size().height - px(245.)
-        };
+        // Leave the title, footer and an outer margin visible in short windows.
+        let height = window.viewport_size().height - px(290.);
         let content = if settings {
             body.into_any_element()
         } else {
@@ -943,7 +979,6 @@ impl Render for Form {
                     .max_h(height.max(px(180.)))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .pr_2()
                     .child(body),
                 &self.scroll,
                 cx.theme().background,
@@ -956,38 +991,30 @@ impl Render for Form {
             .gap_4()
             .child(content)
             .when(!self.error.is_empty(), |view| {
-                view.child(
-                    div()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(cx.theme().danger.opacity(0.10))
-                        .text_color(cx.theme().danger)
-                        .text_sm()
-                        .child(self.error.clone()),
-                )
+                view.child(error_banner(None, self.error.clone(), None, cx))
             })
             .when(!settings, |view| {
                 view.child(
                     h_flex()
                         .w_full()
-                        .min_h(px(48.))
                         .flex_shrink_0()
                         .justify_end()
-                        .when(settings, |row| row.justify_start())
                         .gap_2()
-                        .pt_1()
-                        .when(!settings, |row| {
-                            row.child(
-                                control("cancel")
-                                    .label(t(&self.locale, "common.cancel"))
-                                    .disabled(self.busy)
-                                    .on_click(
-                                        cx.listener(|_, _, _, cx| cx.emit(FormEvent::Cancel)),
-                                    ),
-                            )
-                        })
+                        .pt_4()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.7))
+                        .child(
+                            control("cancel")
+                                .h(px(32.))
+                                .px_4()
+                                .label(t(&self.locale, "common.cancel"))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Cancel))),
+                        )
                         .child(
                             control("submit")
+                                .h(px(32.))
+                                .px_4()
                                 .primary()
                                 .label(t(
                                     &self.locale,
@@ -995,8 +1022,6 @@ impl Render for Form {
                                         "common.saving"
                                     } else if creating {
                                         "new.create"
-                                    } else if settings {
-                                        "native.saveTransferSettings"
                                     } else {
                                         "common.save"
                                     },

@@ -8,6 +8,7 @@ use crate::{
     form::{Form, FormEvent, FormKind, limit_text},
     i18n::t,
     model::*,
+    ui_style::{TabularExt, hint},
     updater::{Channel, PreparedUpdate, Status as UpdateStatus},
 };
 use fluxion_core::*;
@@ -58,6 +59,8 @@ pub struct Workspace {
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
+    speed_marked: Option<usize>,
+    speed_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
 
 impl Workspace {
@@ -142,6 +145,8 @@ impl Workspace {
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            speed_marked: None,
+            speed_bounds: Default::default(),
         }
     }
     pub fn observe_root(&mut self, root: &Entity<Root>, cx: &mut Context<Self>) {
@@ -269,12 +274,7 @@ impl Workspace {
                 self.store.tasks = tasks.into_iter().map(Rc::new).collect();
                 self.settings = settings;
                 self.loading = false;
-                self.store.speeds.retain(|id, _| {
-                    self.store
-                        .tasks
-                        .iter()
-                        .any(|t| t.id == *id && active(&t.state))
-                });
+                self.store.retain_active_speeds();
                 self.checked
                     .retain(|id| self.store.tasks.iter().any(|t| t.id == *id));
                 if let Some(id) = self.selected {
@@ -409,7 +409,7 @@ impl Workspace {
                 }
                 if matches!(action, TaskAction::Delete(_)) {
                     self.store.tasks.retain(|task| !ids.contains(&task.id));
-                    self.store.speeds.retain(|id, _| !ids.contains(id));
+                    ids.iter().for_each(|id| self.store.clear_speed(id));
                 }
                 if matches!(
                     action,
@@ -501,6 +501,7 @@ impl Workspace {
             self.detail = None;
             self.detail_limits = Default::default();
             self.bt = None;
+            self.speed_marked = None;
         }
         self.selected = Some(id);
         self.preferences.detail_open = true;
@@ -591,31 +592,41 @@ impl Workspace {
                 let view = view.clone();
                 let ids = ids.clone();
                 dialog
-                    .title(label.clone())
+                    .title(div().text_size(px(17.)).child(label.clone()))
                     .child(
                         v_flex()
                             .gap_2()
+                            .text_size(px(13.))
                             .child(div().font_medium().child(selection.clone()))
-                            .child(message.clone()),
+                            .child(message.clone())
+                            .when(matches!(action, TaskAction::Delete(_)), |content| {
+                                content.child(
+                                    div().pt_2().child(
+                                        Checkbox::new("delete-files")
+                                            .text_size(px(13.))
+                                            .label(delete_label.clone())
+                                            .checked(files.get())
+                                            .on_click(move |value, _, cx| {
+                                                checked.set(*value);
+                                                cx.refresh_windows();
+                                            }),
+                                    ),
+                                )
+                            }),
                     )
                     .confirm()
                     .button_props(
                         DialogButtonProps::default()
                             .ok_text(label.clone())
+                            // Only the irreversible action wears the danger color.
+                            .ok_variant(if matches!(action, TaskAction::Delete(_)) {
+                                ButtonVariant::Danger
+                            } else {
+                                ButtonVariant::Primary
+                            })
                             .cancel_text(cancel.clone()),
                     )
                     .overlay_closable(false)
-                    .when(matches!(action, TaskAction::Delete(_)), |d| {
-                        d.child(
-                            Checkbox::new("delete-files")
-                                .label(delete_label.clone())
-                                .checked(files.get())
-                                .on_click(move |value, _, cx| {
-                                    checked.set(*value);
-                                    cx.refresh_windows();
-                                }),
-                        )
-                    })
                     .on_ok(move |_, _, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if !this.busy {
@@ -680,7 +691,7 @@ impl Workspace {
         let focus = form.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
             dialog
-                .title(title.clone())
+                .title(div().text_size(px(17.)).child(title.clone()))
                 .w(px(600.))
                 .margin_top(px(60.))
                 .keyboard(!form.read(cx).busy)
@@ -785,15 +796,13 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let modal = Root::render_dialog_layer(window, cx);
         let notifications = Root::render_notification_layer(window, cx);
-        let narrow = window.viewport_size().width < px(1020.);
+        let narrow = !wide_layout(window);
         self.detail_panel.set_open(
             self.preferences.detail_open && self.selected.is_some() && !self.settings_open,
         );
         let detail_progress = self.detail_panel.frame(window);
         let detail_visible = self.detail_panel.open || detail_progress > 0.;
-        let detail_width = window.viewport_size().width
-            - px(208. + 12.)
-            - if narrow { px(0.) } else { px(384. + 12.) };
+        let detail_width = inspector_width(window);
         div()
             .id("workspace")
             .key_context("Downloads")
@@ -803,7 +812,7 @@ impl Render for Workspace {
             .text_size(px(14.))
             .text_color(cx.theme().foreground)
             .relative()
-            .bg(canvas_color(cx))
+            .bg(cx.theme().sidebar)
             .on_action(cx.listener(|this, _: &crate::NewDownload, window, cx| {
                 this.open_form(FormKind::Create, window, cx)
             }))
@@ -894,7 +903,7 @@ impl Render for Workspace {
                 h_flex()
                     .size_full()
                     .items_start()
-                    .child(self.sidebar(cx))
+                    .child(self.sidebar(window, cx))
                     .child(
                         h_flex()
                             .h_full()
@@ -941,9 +950,9 @@ impl Render for Workspace {
                         .right_3()
                         .w(detail_width * detail_progress)
                         .overflow_hidden()
-                        .rounded_xl()
+                        .rounded(px(PANE_RADIUS))
                         .bg(cx.theme().background)
-                        .shadow_lg()
+                        .shadow_xl()
                         .child(
                             h_flex()
                                 .h_full()
@@ -955,26 +964,44 @@ impl Render for Workspace {
             .when(!self.error.is_empty() && self.form.is_none(), |v| {
                 v.child(
                     h_flex()
+                        .occlude()
                         .absolute()
-                        .bottom_4()
-                        .left(px(220.))
-                        .right_4()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
-                        .rounded_lg()
-                        .bg(cx.theme().background)
-                        .border_1()
-                        .border_color(cx.theme().danger)
-                        .shadow_lg()
-                        .child(icon_view("triangle-alert").text_color(cx.theme().danger))
-                        .child(div().flex_1().min_w_0().text_sm().child(self.error.clone()))
+                        .bottom_6()
+                        .left(px(SIDEBAR_WIDTH + 24.))
+                        .right(px(36.))
+                        .justify_center()
                         .child(
-                            self.icon_button("dismiss", "close", "common.dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.error.clear();
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .max_w(px(620.))
+                                .gap_3()
+                                .pl_4()
+                                .pr_2()
+                                .py_2()
+                                .rounded(px(12.))
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(cx.theme().danger.opacity(0.4))
+                                .shadow_xl()
+                                .child(
+                                    icon_view("triangle-alert")
+                                        .size(px(18.))
+                                        .flex_shrink_0()
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(13.))
+                                        .child(self.error.clone()),
+                                )
+                                .child(
+                                    self.icon_button("dismiss", "close", "common.dismiss")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.error.clear();
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -983,30 +1010,41 @@ impl Render for Workspace {
     }
 }
 
-// Large surfaces are separated by space and tone, not outlines or bevels.
-fn canvas_color(cx: &App) -> Hsla {
-    rgb(if cx.theme().is_dark() {
-        0x13161c
-    } else {
-        0xeff2f6
-    })
-    .into()
+const SIDEBAR_WIDTH: f32 = 208.;
+const PANE_GAP: f32 = 12.;
+const PANE_RADIUS: f32 = 14.;
+
+/// Below this width the inspector covers the list instead of sharing the row.
+fn wide_layout(window: &Window) -> bool {
+    window.viewport_size().width >= px(1020.)
 }
-fn inset_color(cx: &App) -> Hsla {
-    rgb(if cx.theme().is_dark() {
-        0x252a32
-    } else {
-        0xf3f5f8
-    })
-    .into()
+fn content_width(window: &Window) -> Pixels {
+    window.viewport_size().width - px(SIDEBAR_WIDTH + PANE_GAP)
 }
-fn selected_color(cx: &App) -> Hsla {
-    rgb(if cx.theme().is_dark() {
-        0x303540
-    } else {
-        0xe9eef5
-    })
-    .into()
+/// The list grows with the window, then leaves the extra room to the inspector.
+fn list_width(window: &Window) -> Pixels {
+    (content_width(window) * 0.4).clamp(px(384.), px(480.))
+}
+fn inspector_width(window: &Window) -> Pixels {
+    content_width(window)
+        - if wide_layout(window) {
+            list_width(window) + px(PANE_GAP)
+        } else {
+            px(0.)
+        }
+}
+
+// Large surfaces are separated by space and tone. A hairline keeps the edge
+// crisp on both the light canvas and the near-black dark one.
+fn pane(cx: &App) -> Div {
+    v_flex()
+        .h_full()
+        .min_w_0()
+        .rounded(px(PANE_RADIUS))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.7))
+        .overflow_hidden()
+        .bg(cx.theme().background)
 }
 
 fn icon_view(name: &str) -> Icon {
@@ -1029,71 +1067,45 @@ fn file_icon(name: &str) -> &'static str {
         _ => "file",
     }
 }
+/// Transfers in progress carry the accent, finished ones settle to green.
 fn state_color(state: &TaskState, cx: &App) -> Hsla {
     match state {
-        TaskState::Downloading | TaskState::Seeding => rgb(if cx.theme().is_dark() {
-            0x94c8ac
-        } else {
-            0x2a7954
-        })
-        .into(),
-        TaskState::Completed => rgb(if cx.theme().is_dark() {
-            0x9badc3
-        } else {
-            0x546e8b
-        })
-        .into(),
+        TaskState::Downloading | TaskState::Resolving | TaskState::Verifying => cx.theme().primary,
+        TaskState::Completed | TaskState::Seeding => cx.theme().success,
         TaskState::Failed => cx.theme().danger,
-        TaskState::Resolving | TaskState::Verifying => cx.theme().primary,
-        _ => cx.theme().muted_foreground,
+        TaskState::Queued | TaskState::Paused | TaskState::Stopped => cx.theme().muted_foreground,
     }
 }
-fn progress_bar(progress: f32, color: Hsla, cx: &App) -> Div {
-    div()
-        .w_full()
-        .h(px(4.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(inset_color(cx))
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(relative(progress))
-                .bg(color)
-                .rounded_full(),
-        )
+fn state_text(state: &TaskState, cx: &App) -> Hsla {
+    let color = state_color(state, cx);
+    if color == cx.theme().primary {
+        cx.theme().link
+    } else {
+        color
+    }
+}
+/// Finished and failed tasks differ by shape as well as by color.
+fn state_icon(state: &TaskState) -> Option<&'static str> {
+    match state {
+        TaskState::Completed => Some("circle-check"),
+        TaskState::Failed => Some("triangle-alert"),
+        _ => None,
+    }
 }
 fn metric(label: String, value: String, cx: &App) -> Div {
     v_flex()
         .flex_1()
         .min_w_0()
-        .gap(px(6.))
+        .gap(px(4.))
+        .child(hint(label, cx))
         .child(
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
+                .text_size(px(15.))
+                .font_medium()
+                .tabular()
+                .whitespace_nowrap()
+                .child(value),
         )
-        .child(div().text_base().font_medium().child(value))
-}
-fn section(label: String, cx: &App) -> Div {
-    div()
-        .text_size(px(13.))
-        .font_semibold()
-        .text_color(cx.theme().muted_foreground)
-        .child(label)
-}
-fn info(label: String, value: String, cx: &App) -> Div {
-    v_flex()
-        .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(div().text_sm().overflow_hidden().child(value))
 }
 fn empty(icon: &str, title: String, copy: String, cx: &App) -> Div {
     v_flex()
@@ -1102,26 +1114,33 @@ fn empty(icon: &str, title: String, copy: String, cx: &App) -> Div {
         .items_center()
         .justify_center()
         .px_8()
-        .gap_3()
+        .gap_2()
         .child(
-            icon_view(icon)
-                .size(px(28.))
-                .text_color(cx.theme().muted_foreground),
+            h_flex()
+                .size(px(52.))
+                .mb_2()
+                .justify_center()
+                .rounded_full()
+                .bg(cx.theme().secondary)
+                .child(
+                    icon_view(icon)
+                        .size(px(24.))
+                        .text_color(cx.theme().muted_foreground),
+                ),
         )
         .child(
             div()
-                .mt_2()
-                .text_base()
-                .font_medium()
+                .text_size(px(15.))
+                .font_semibold()
                 .text_center()
                 .child(title),
         )
         .child(
             div()
-                .text_sm()
+                .text_size(px(13.))
                 .text_center()
                 .text_color(cx.theme().muted_foreground)
-                .max_w(px(260.))
+                .max_w(px(340.))
                 .child(copy),
         )
 }

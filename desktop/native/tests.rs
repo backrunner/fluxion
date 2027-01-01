@@ -506,3 +506,92 @@ fn editing_browser_source_clears_inherited_credentials(cx: &mut gpui::TestAppCon
         assert!(!input.credentials.extra.contains_key(SECRET_HTTP_SOURCE_URL));
     });
 }
+
+#[test]
+fn shared_size_units_are_named_once() {
+    use crate::model::bytes_pair;
+    assert_eq!(bytes_pair(428 << 20, Some(900 << 20)), "428.0 / 900.0 MB");
+    assert_eq!(bytes_pair(97 << 20, Some(3 << 30)), "97.0 MB / 3.0 GB");
+    assert_eq!(bytes_pair(0, None), "0 B / —");
+}
+
+#[test]
+fn speed_history_ends_with_the_transfer() {
+    let mut store = crate::model::TaskStore::default();
+    let mut first = task(TaskState::Downloading);
+    first.id = uuid::Uuid::new_v4();
+    let mut second = task(TaskState::Downloading);
+    second.id = uuid::Uuid::new_v4();
+    let ids = [first.id, second.id];
+    store.apply(&CoreEvent::TaskCreated(first));
+    store.apply(&CoreEvent::TaskCreated(second));
+    for (id, rate) in ids.into_iter().zip([40, 60]) {
+        store.apply(&CoreEvent::TaskSpeed(TaskSpeed {
+            task_id: id,
+            download_bytes_per_second: rate,
+            upload_bytes_per_second: 1,
+        }));
+    }
+    assert_eq!(store.total_speed(), (100, 2));
+    assert_eq!(store.history[&ids[0]].peak(), 40);
+    assert_eq!(store.total_history.peak(), 100);
+    store.apply(&CoreEvent::TaskStateChanged {
+        task_id: ids[0],
+        state: TaskState::Paused,
+    });
+    assert!(!store.history.contains_key(&ids[0]));
+    assert_eq!(store.total_speed(), (60, 1));
+    // A snapshot can drop a transfer without any state event for it.
+    store.tasks.retain(|task| task.id != ids[1]);
+    store.retain_active_speeds();
+    assert!(store.history.is_empty() && store.speeds.is_empty());
+}
+
+#[test]
+fn every_locale_defines_the_same_interface_text() {
+    let keys = |text: &str| {
+        serde_json::from_str::<std::collections::BTreeMap<String, String>>(text)
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    let english = keys(include_str!("../assets/locales/en.json"));
+    for other in [
+        include_str!("../assets/locales/zh-CN.json"),
+        include_str!("../assets/locales/ja.json"),
+        include_str!("../assets/locales/ko.json"),
+    ] {
+        assert_eq!(english, keys(other));
+    }
+}
+
+#[gpui::test]
+fn settings_save_follows_unsaved_edits(cx: &mut gpui::TestAppContext) {
+    use crate::form::{Form, FormKind};
+    use gpui::AppContext;
+    cx.update(gpui_component::init);
+    let saved = SettingsSnapshot::default();
+    let snapshot = saved.clone();
+    let mut entity = None;
+    let window = cx.add_window(|window, cx| {
+        let form = cx.new(|cx| Form::new(FormKind::Settings(snapshot), "en".into(), window, cx));
+        entity = Some(form.clone());
+        gpui_component::Root::new(form, window, cx)
+    });
+    let form = entity.unwrap();
+    let edit = |value: &'static str, cx: &mut gpui::TestAppContext| {
+        window
+            .update(cx, |_, window, cx| {
+                form.update(cx, |form, cx| {
+                    form.set("down", value, window, cx);
+                    form.has_changes(&saved, cx)
+                })
+            })
+            .unwrap()
+    };
+    assert!(!edit("", cx));
+    assert!(edit("512", cx));
+    // Save stays available so it can explain an invalid value.
+    assert!(edit("fast", cx));
+    assert!(!edit("", cx));
+}

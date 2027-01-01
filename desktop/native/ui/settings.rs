@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui_style::{
-    control, preference_row, scroll_mask, segment, segments, separator, settings_group,
+    control, group_title, preference_row, scroll_mask, segment, segments, separator, settings_group,
 };
 use gpui_component::switch::Switch;
 
@@ -9,7 +9,7 @@ fn settings_link(id: &'static str, label: String, cx: &App) -> Button {
         h_flex()
             .gap_1p5()
             .text_size(px(13.))
-            .text_color(cx.theme().primary)
+            .text_color(cx.theme().link)
             .child(label)
             .child(icon_view("external-link").size(px(13.))),
     )
@@ -19,8 +19,12 @@ impl Workspace {
     pub(super) fn settings_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // Resolve the form width before laying out percentage-sized groups.
         // GPUI otherwise measures nested percentage widths from their content.
-        // Sidebar (208), outer gutter (12), and equal content insets (28 each).
-        let content_width = window.viewport_size().width - px(208. + 12. + 28. * 2.);
+        // Two pane borders and equal content insets (28 each).
+        let group_width = content_width(window) - px(2. + 28. * 2.);
+        let changed = self
+            .settings_form
+            .as_ref()
+            .is_some_and(|form| form.read(cx).has_changes(&self.settings, cx));
         let mut appearance = segments(cx);
         for (id, name) in [
             ("system", "native.system"),
@@ -99,31 +103,22 @@ impl Workspace {
         let updates = v_flex()
             .w_full()
             .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .child(self.tr("native.updateChannel")),
-                    )
-                    .child(channels),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        self.tr(if self.preferences.update_channel == Channel::Stable {
-                            "native.stableHint"
-                        } else {
-                            "native.betaHint"
-                        }),
-                    ),
-            )
+            .child(preference_row(
+                self.tr("native.updateChannel"),
+                Some(
+                    self.tr(if self.preferences.update_channel == Channel::Stable {
+                        "native.stableHint"
+                    } else {
+                        "native.betaHint"
+                    }),
+                ),
+                channels,
+                cx,
+            ))
             .child(separator(cx))
             .child(preference_row(
                 self.tr("native.autoUpdates"),
+                Some(self.tr("native.autoUpdatesHint")),
                 Switch::new("startup-update-checks")
                     .small()
                     .checked(self.preferences.auto_check_updates)
@@ -132,13 +127,8 @@ impl Workspace {
                         this.persist(cx);
                     }))
                     .hover_tooltip("update-checks-tooltip", self.tr("native.autoUpdates")),
+                cx,
             ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.tr("native.autoUpdatesHint")),
-            )
             .child(separator(cx))
             .child(
                 h_flex()
@@ -250,13 +240,56 @@ impl Workspace {
                     )
                 },
             );
-        v_flex()
+        let about = if cfg!(feature = "app-store") {
+            v_flex()
+                .gap_1()
+                .child(group_title(format!("Fluxion {}", crate::updater::VERSION)))
+                .child(hint(self.tr("native.storeUpdates"), cx))
+        } else {
+            settings_group(self.tr("settings.update.title"), None, updates, cx)
+        };
+        let privacy = v_flex()
+            .w_full()
+            .gap_2()
+            .child(group_title(self.tr("native.privacyTitle")))
+            .child(hint(self.tr("native.privacySummary"), cx).w_full())
+            .child(
+                h_flex()
+                    .gap_x_5()
+                    .gap_y_1()
+                    .flex_wrap()
+                    .child(
+                        settings_link("privacy-policy", self.tr("native.privacyPolicy"), cx)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.send(Command::Document(true), cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        settings_link(
+                            "third-party-notices",
+                            self.tr("native.thirdPartyNotices"),
+                            cx,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.send(Command::Document(false), cx)),
+                        ),
+                    )
+                    .child(
+                        settings_link("support", self.tr("native.support"), cx).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                cx.open_url(if this.preferences.locale == "zh-CN" {
+                                    "https://fluxion.alkinum.com/zh/support/"
+                                } else {
+                                    "https://fluxion.alkinum.com/support/"
+                                });
+                            }),
+                        ),
+                    ),
+            );
+        pane(cx)
             .flex_1()
-            .min_w_0()
-            .h_full()
-            .rounded_xl()
-            .overflow_hidden()
-            .bg(cx.theme().background)
             .child(
                 h_flex()
                     .h(px(60.))
@@ -264,15 +297,23 @@ impl Workspace {
                     .px_7()
                     .border_b_1()
                     .border_color(cx.theme().border.opacity(0.7))
-                    .text_size(px(17.))
-                    .font_semibold()
                     .justify_between()
-                    .child(self.tr("settings.title"))
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_semibold()
+                            .child(self.tr("settings.title")),
+                    )
                     .child(
                         control("save-transfer-settings")
+                            .h(px(32.))
                             .primary()
-                            .label(self.tr(if self.busy { "common.saving" } else { "native.saveTransferSettings" }))
-                            .disabled(self.busy || self.settings_form.is_none())
+                            .label(self.tr(if self.busy {
+                                "common.saving"
+                            } else {
+                                "native.saveTransferSettings"
+                            }))
+                            .disabled(self.busy || !changed)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = &this.settings_form {
                                     form.update(cx, |form, cx| form.submit(cx));
@@ -282,91 +323,46 @@ impl Workspace {
             )
             .child(
                 scroll_mask(
-                div()
-                    .id("settings-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.settings_scroll)
-                    .px_7()
-                    .pt_5()
-                    .pb_7()
-                    .child(
-                        v_flex()
-                            .w(content_width)
-                            .flex_shrink_0()
-                            .gap_6()
-                            .child(settings_group(
-                                self.tr("settings.appearance.title"),
-                                v_flex().w_full().gap_2()
-                                    .child(preference_row(self.tr("native.theme"), appearance))
-                                    .child(separator(cx))
-                                    .child(preference_row(self.tr("native.language"), languages)),
-                                cx,
-                            ))
-                            .when(!cfg!(feature = "app-store"), |view| view.child(settings_group(
-                                self.tr("settings.update.title"),
-                                updates,
-                                cx,
-                            )))
-                            .when(cfg!(feature = "app-store"), |view| {
-                                view.child(
+                    div()
+                        .id("settings-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.settings_scroll)
+                        .px_7()
+                        .pt_6()
+                        .pb_7()
+                        .child(
+                            v_flex()
+                                .w(group_width)
+                                .flex_shrink_0()
+                                .gap_7()
+                                .child(settings_group(
+                                    self.tr("settings.appearance.title"),
+                                    Some(self.tr("settings.appearance.copy")),
                                     v_flex()
+                                        .w_full()
                                         .gap_2()
-                                        .child(section(
-                                            format!("Fluxion {}", crate::updater::VERSION),
+                                        .child(preference_row(
+                                            self.tr("native.theme"),
+                                            None,
+                                            appearance,
                                             cx,
                                         ))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(self.tr("native.storeUpdates")),
-                                        ),
-                                )
-                            })
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(section(self.tr("native.privacyTitle"), cx))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .w_full()
-                                            .child(self.tr("native.privacySummary")),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_x_5()
-                                            .gap_y_1()
-                                            .flex_wrap()
-                                            .child(
-                                                settings_link("privacy-policy", self.tr("native.privacyPolicy"), cx)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.send(Command::Document(true), cx)
-                                                    })),
-                                            )
-                                            .child(
-                                                settings_link("third-party-notices", self.tr("native.thirdPartyNotices"), cx)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.send(Command::Document(false), cx)
-                                                    })),
-                                            )
-                                            .child(
-                                                settings_link("support", self.tr("native.support"), cx)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.open_url(if this.preferences.locale == "zh-CN" {
-                                                            "https://fluxion.alkinum.com/zh/support/"
-                                                        } else {
-                                                            "https://fluxion.alkinum.com/support/"
-                                                        });
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .children(self.settings_form.clone()),
-                    ),
+                                        .child(separator(cx))
+                                        .child(preference_row(
+                                            self.tr("native.language"),
+                                            None,
+                                            languages,
+                                            cx,
+                                        )),
+                                    cx,
+                                ))
+                                // Transfer preferences follow the immediate ones,
+                                // directly below the Save action they belong to.
+                                .children(self.settings_form.clone())
+                                .child(about)
+                                .child(privacy),
+                        ),
                     &self.settings_scroll,
                     cx.theme().background,
                 )

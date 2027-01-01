@@ -71,8 +71,18 @@ pub fn scroll_mask(content: impl IntoElement, scroll: &ScrollHandle, background:
         )
 }
 
+/// Equal-width digits keep live numbers from shifting as they update.
+pub trait TabularExt: Styled + Sized {
+    fn tabular(mut self) -> Self {
+        self.text_style().get_or_insert_default().font_features =
+            Some(FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
+        self
+    }
+}
+impl<E: Styled> TabularExt for E {}
+
 pub fn control(id: impl Into<ElementId>) -> Button {
-    Button::new(id).small().h(px(30.)).px_3().rounded(px(6.))
+    Button::new(id).small().h(px(30.)).px_3().rounded(px(7.))
 }
 
 pub fn separator(cx: &App) -> Div {
@@ -83,66 +93,190 @@ pub fn separator(cx: &App) -> Div {
         .bg(cx.theme().border.opacity(0.7))
 }
 
-pub fn settings_group(title: String, content: impl IntoElement, cx: &App) -> Div {
+/// The single raised surface used for grouped values, metrics and settings.
+pub fn card(cx: &App) -> Div {
     v_flex()
         .w_full()
         .flex_shrink_0()
-        .gap_2()
-        .child(div().px_1().text_size(px(13.)).font_semibold().child(title))
-        .child(
-            v_flex()
-                .w_full()
-                .p_4()
-                .gap_3()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.7))
-                .bg(cx.theme().secondary.opacity(0.45))
-                .child(content),
-        )
+        .rounded(px(12.))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.8))
+        .bg(cx.theme().muted.opacity(0.7))
 }
 
-pub fn preference_row(label: String, control: impl IntoElement) -> Div {
+pub fn group_title(title: String) -> Div {
+    div().text_size(px(13.)).font_semibold().child(title)
+}
+
+pub fn hint(text: String, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+pub fn settings_group(
+    title: String,
+    description: Option<String>,
+    content: impl IntoElement,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .gap_3()
+        .child(
+            v_flex()
+                .gap_1()
+                .child(group_title(title))
+                .when_some(description, |view, text| view.child(hint(text, cx))),
+        )
+        .child(card(cx).px_4().py_3().gap_3().child(content))
+}
+
+/// A setting with its explanation under the label and its control on the right.
+pub fn preference_row(
+    label: String,
+    description: Option<String>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
     h_flex()
         .w_full()
-        .min_h(px(32.))
-        .gap_3()
+        .min_h(px(36.))
+        .gap_x_4()
+        .gap_y_2()
         .flex_wrap()
         .child(
-            div()
+            v_flex()
                 .flex_1()
-                .min_w(px(100.))
-                .text_size(px(13.))
-                .child(label),
+                .min_w(px(160.))
+                .gap_1()
+                .child(div().text_size(px(13.)).child(label))
+                .when_some(description, |view, text| view.child(hint(text, cx))),
         )
-        .child(control)
+        .child(div().flex_shrink_0().child(control))
 }
 
 pub fn segments(cx: &App) -> Div {
     h_flex()
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(7.))
-        .bg(cx.theme().secondary_hover.opacity(0.65))
+        .rounded(px(9.))
+        .bg(cx.theme().secondary_hover.opacity(0.7))
 }
 
 pub fn segment(id: impl Into<ElementId>, label: String, selected: bool, cx: &App) -> Button {
     control(id)
         .ghost()
         .h(px(26.))
-        .px_2()
-        .child(div().text_size(px(13.)).child(label))
+        .px(px(10.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .when(selected, |label| label.font_medium())
+                .text_color(if selected {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .child(label),
+        )
         .when(selected, |button| {
             button
                 .bg(if cx.theme().is_dark() {
-                    cx.theme().secondary_hover
+                    cx.theme().secondary_active
                 } else {
                     cx.theme().background
                 })
                 .border_color(cx.theme().border.opacity(0.6))
-                .text_color(cx.theme().foreground)
                 .shadow_xs()
         })
+}
+
+pub fn progress_bar(progress: f32, color: Hsla, height: f32, cx: &App) -> Div {
+    // Lighten the start instead of fading it, which would pick up the track.
+    let start = Hsla {
+        l: (color.l + 0.14).min(0.86),
+        ..color
+    };
+    div()
+        .w_full()
+        .h(px(height))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(cx.theme().foreground.opacity(0.08))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(progress))
+                .when(progress > 0., |bar| bar.min_w(px(height)))
+                .rounded_full()
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(start, 0.),
+                    linear_color_stop(color, 1.),
+                )),
+        )
+}
+
+/// A key hint matching the shortcuts shown in the menu bar.
+pub fn key_hint(keys: &'static str, color: Hsla) -> Div {
+    div()
+        .px(px(5.))
+        .h(px(18.))
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .bg(color.opacity(0.16))
+        .text_size(px(11.))
+        .text_color(color)
+        .child(keys)
+}
+
+/// Failures name the problem and keep the next step beside it.
+pub fn error_banner(
+    title: Option<String>,
+    message: String,
+    advice: Option<String>,
+    cx: &App,
+) -> Div {
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .items_start()
+        .gap_3()
+        .p_3()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(cx.theme().danger.opacity(0.25))
+        .bg(cx.theme().danger.opacity(0.07))
+        .child(
+            Icon::default()
+                .path("icons/triangle-alert.svg")
+                .size(px(16.))
+                .mt(px(2.))
+                .flex_shrink_0()
+                .text_color(cx.theme().danger),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .text_size(px(13.))
+                .when_some(title, |view, title| {
+                    view.child(
+                        div()
+                            .font_semibold()
+                            .text_color(cx.theme().danger)
+                            .child(title),
+                    )
+                })
+                .child(message)
+                .when_some(advice, |view, text| view.child(hint(text, cx))),
+        )
 }
 
 /// Presentation state for a disclosure card. Keep the last measured natural
@@ -204,9 +338,11 @@ impl CollapseState {
 }
 
 /// A full-width disclosure header and clipped, naturally sized form content.
+/// The chevron leads the title so an optional action owns the right edge.
 pub fn collapse_card(
     state: &mut CollapseState,
     header: Button,
+    title: String,
     action: Option<Button>,
     content: Div,
     window: &mut Window,
@@ -221,39 +357,36 @@ pub fn collapse_card(
     } else {
         state.started = None;
     }
-    let mut card = v_flex()
-        .w_full()
-        .flex_shrink_0()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.7))
-        .bg(cx.theme().secondary.opacity(0.35))
-        .overflow_hidden()
-        .child(
-            h_flex()
-                .w_full()
-                .hover(|row| row.bg(cx.theme().foreground.opacity(0.025)))
-                .child(
-                    header
-                        .custom(
-                            ButtonCustomVariant::new(cx)
-                                .foreground(cx.theme().secondary_foreground)
-                                .active(cx.theme().foreground.opacity(0.05)),
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .rounded(px(0.))
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .xsmall()
-                                .text_color(cx.theme().muted_foreground)
-                                .transform(Transformation::rotate(percentage(progress * 0.25))),
-                        ),
-                )
-                .when_some(action, |row, button| {
-                    row.child(div().pr_2().flex_shrink_0().child(button))
-                }),
-        );
+    let mut card = card(cx).overflow_hidden().child(
+        h_flex()
+            .w_full()
+            .hover(|row| row.bg(cx.theme().foreground.opacity(0.03)))
+            .child(
+                header
+                    .custom(
+                        ButtonCustomVariant::new(cx).foreground(cx.theme().secondary_foreground),
+                    )
+                    .h(px(44.))
+                    .flex_1()
+                    .min_w_0()
+                    .justify_start()
+                    .rounded(px(0.))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(px(14.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .transform(Transformation::rotate(percentage(progress * 0.25))),
+                            )
+                            .child(div().text_size(px(13.)).font_medium().child(title)),
+                    ),
+            )
+            .when_some(action, |row, button| {
+                row.child(div().pr_2().flex_shrink_0().child(button))
+            }),
+    );
     if state.open || animating {
         let height = state.height.clone();
         card = card.child(
@@ -271,7 +404,7 @@ pub fn collapse_card(
                     content
                         .w_full()
                         .flex_shrink_0()
-                        .p_3()
+                        .p_4()
                         .border_t_1()
                         .border_color(cx.theme().border.opacity(0.6)),
                 ),

@@ -8,6 +8,7 @@ removed. The navigation / task list / inspector structure is preserved.
 
 - `desktop/native/ui.rs`: workspace state, commands, keyboard navigation and dialogs.
 - `desktop/native/ui/`: virtual task list, sidebar, inspector and settings views.
+- `desktop/native/speed.rs`: one-minute speed history and the area chart drawn from it.
 - `desktop/native/form.rs`: native inputs, validation, per-protocol task creation,
   limits, trackers, file selection and system file dialogs.
 - `desktop/native/backend.rs`: bounded command/event channels and asynchronous
@@ -100,11 +101,26 @@ immediate UI/update preferences from explicitly saved transfer settings. Keep
 units with field labels. Destructive confirmation titles remain short; selected
 counts belong in their bodies.
 
-The list header, search/sort bar, filters and batch controls share 24 px side
-insets. Header buttons use 32 px targets. Search and sort share one 32 px surface;
-the sort menu is separated from the input by a short vertical divider.
-Leave 12 px between the search bar and filters and above/below the 36 px batch
-control group. Separate the delete action inside that group with a short divider.
+The window background is the canvas; the list, inspector and settings are rounded
+panes on top of it with 12 px gaps. The sidebar sits directly on the canvas and
+owns every task filter (Downloads, Active, Completed, Paused, Failed and Trash)
+with live counts, followed by the total transfer speed and Settings.
+
+The list header, search/sort bar and batch controls share 24 px side insets.
+Header buttons use 32 px targets. Search and sort share one surface; the sort
+menu is separated from the input by a short vertical divider. Outside Trash, the
+batch delete action appears only in selection mode, behind a short divider, so
+removing tasks always starts from a deliberate selection.
+
+State uses one color each: accent while transferring, green when completed or
+seeding, crimson when failed and muted when idle. Completed and failed states
+also carry an icon, because the red and green are not distinct for every viewer.
+Rows show a progress bar only while there is progress left to make, and failed
+rows show the error in place of the size.
+
+The inspector leads with a state label and one large progress figure. Speed and
+remaining time appear only during a transfer, with a 60 second speed chart:
+one series, a zero baseline, and the value under the pointer in its caption.
 
 The detail title keeps the file icon, name and size on one line, with a compact
 protocol tag aligned to the right. Reserve metadata width before truncating long
@@ -116,7 +132,9 @@ redacted source. Show creation time as a label/value row in the UI locale and
 the local time zone.
 
 Shared control geometry and settings groups live in `desktop/native/ui_style.rs`.
-Keep the existing orange accent and cool neutral palette. Use 13 px field labels,
+Keep the orange accent and cool neutral palette set in `apply_theme`, which the
+website and browser extension repeat as CSS variables. `primary` is for solid
+controls; accent-colored text uses the darker `link` step. Use 13 px field labels,
 subtle input borders and shadows, and a distinct selected segment in both themes.
 Settings groups fill the available pane width with equal 28 px side insets;
 labels remain on the left and switches on the right. The update footer pairs
@@ -144,3 +162,8 @@ the file icon stays beside the title while the status row shares its left edge.
 Inspector actions sit in the fixed header beside the collapse control. Advanced
 settings and rate limits share animated disclosure cards; all workspace scroll
 containers use measured edge fades.
+
+The 2027-01-01 redesign passed 38 default desktop tests and 29 App Store feature
+tests. Its layouts were inspected in light and dark appearance, with Simplified
+Chinese at 760 px and the other locales at 1180 px. That used a temporary harness
+that compiles these sources against a locally patched GPUI, not the packaged app.
