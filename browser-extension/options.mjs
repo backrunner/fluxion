@@ -10,7 +10,10 @@ async function load() {
   $("unknown").checked = data.settings.captureUnknown;
   $("headers").value = data.settings.extraHeaders.join(", ");
   status(data.lastStatus);
-  if (!data.downloads.length) $("downloads").textContent = "暂无进行中的下载";
+  if (!data.downloads.length) {
+    const empty = document.createElement("p"); empty.className = "empty"; empty.textContent = "暂无进行中的下载";
+    $("downloads").append(empty);
+  }
   for (const item of data.downloads) {
     const row = document.createElement("div"); row.className = "download";
     const label = document.createElement("span"); label.textContent = item.filename; label.title = item.filename;
